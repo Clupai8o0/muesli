@@ -173,6 +173,16 @@ public struct CustomWordMatcher {
 
     private static func similarity(candidateTokens: [String], entry: Entry) -> Double? {
         guard candidateTokens.count == entry.tokens.count else { return nil }
+        // Jaro-Winkler's prefix bonus lets a short everyday word reach the threshold
+        // against a longer entry ("first" -> "Firestore" scores ~0.87). Misheard names
+        // keep roughly their length, so fuzzy matches must too; looser thresholds
+        // allow proportionally looser lengths.
+        let minimumLengthRatio = entry.matchingThreshold - 0.10
+        for (candidate, target) in zip(candidateTokens, entry.tokens) {
+            let shorter = Double(min(candidate.count, target.count))
+            let longer = Double(max(candidate.count, target.count))
+            guard longer > 0, shorter / longer >= minimumLengthRatio else { return nil }
+        }
 
         if entry.tokens.count == 1 {
             let score = jaroWinklerSimilarity(candidateTokens[0], entry.tokens[0])

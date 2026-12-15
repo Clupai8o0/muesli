@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "note": "Dictation quality set for Phase 3 (Muesli vs Wispr Flow). 'spoken' is what the speaker says, fillers and self-corrections included. 'expected' is the ideal pasted text. Synthetic: no real dictations.",
+  "dictionary": [
+    {"word": "Anirudh"},
+    {"word": "Gurung"},
+    {"word": "Kestrel"},
+    {"word": "MonoCode"},
+    {"word": "Muesli"},
+    {"word": "Siobhan"},
+    {"word": "Raghunathan"},
+    {"word": "Firestore"},
+    {"word": "Kubernetes"},
+    {"word": "PostgreSQL"},
+    {"word": "test flight", "replacement": "TestFlight"},
+    {"word": "swift ui", "replacement": "SwiftUI"},
+    {"word": "use effect", "replacement": "useEffect"},
+    {"word": "mono code", "replacement": "MonoCode"}
+  ],
+  "samples": [
+    {"id": "acc-01", "category": "accent", "spoken": "I will send you the updated report by tomorrow evening, so please check your inbox before the meeting.", "expected": "I will send you the updated report by tomorrow evening, so please check your inbox before the meeting."},
+    {"id": "acc-02", "category": "accent", "spoken": "The weather in Kathmandu has been quite cold this week, but the flights are still running on schedule.", "expected": "The weather in Kathmandu has been quite cold this week, but the flights are still running on schedule."},
+    {"id": "acc-03", "category": "accent", "spoken": "Um, can you, uh, remind me what we decided about the budget for the third quarter?", "expected": "Can you remind me what we decided about the budget for the third quarter?"},
+    {"id": "acc-04", "category": "accent", "spoken": "Honestly I think the design looks good, but the onboarding feels a bit too long for new users.", "expected": "Honestly, I think the design looks good, but the onboarding feels a bit too long for new users."},
+    {"id": "acc-05", "category": "accent", "spoken": "We should probably move the standup to nine thirty because half the team is in a different time zone.", "expected": "We should probably move the standup to 9:30 because half the team is in a different time zone."},
+    {"id": "acc-06", "category": "accent", "spoken": "Thanks for the quick reply. I have attached the invoice and the signed contract for your records.", "expected": "Thanks for the quick reply. I have attached the invoice and the signed contract for your records."},
+
+    {"id": "name-01", "category": "names", "spoken": "Hi Siobhan, Anirudh here. Can we move our call with Priya Raghunathan to Thursday?", "expected": "Hi Siobhan, Anirudh here. Can we move our call with Priya Raghunathan to Thursday?"},
+    {"id": "name-02", "category": "names", "spoken": "Anirudh Gurung is the lead developer on the Kestrel dashboard project.", "expected": "Anirudh Gurung is the lead developer on the Kestrel dashboard project."},
+    {"id": "name-03", "category": "names", "spoken": "I tested the new build of Muesli inside MonoCode and it worked fine.", "expected": "I tested the new build of Muesli inside MonoCode and it worked fine."},
+    {"id": "name-04", "category": "names", "spoken": "Please forward this to Joaquin Nguyen and cc Aoife O'Sullivan from the Dublin office.", "expected": "Please forward this to Joaquin Nguyen and CC Aoife O'Sullivan from the Dublin office."},
+    {"id": "name-05", "category": "names", "spoken": "Ravi and Anjali from Deakin University will join the review on Monday.", "expected": "Ravi and Anjali from Deakin University will join the review on Monday."},
+    {"id": "name-06", "category": "names", "spoken": "Ask Tenzing whether the Kestrel staging server is back up yet.", "expected": "Ask Tenzing whether the Kestrel staging server is back up yet."},
+
+    {"id": "tech-01", "category": "tech", "spoken": "Run npm install, then start the dev server with npm run dev.", "expected": "Run npm install, then start the dev server with npm run dev."},
+    {"id": "tech-02", "category": "tech", "spoken": "The Firestore rules block writes unless the user has a valid OAuth token.", "expected": "The Firestore rules block writes unless the user has a valid OAuth token."},
+    {"id": "tech-03", "category": "tech", "spoken": "We migrated the PostgreSQL database and deployed the API to Kubernetes.", "expected": "We migrated the PostgreSQL database and deployed the API to Kubernetes."},
+    {"id": "tech-04", "category": "tech", "spoken": "The use effect hook re-renders the component every time the state changes.", "expected": "The useEffect hook re-renders the component every time the state changes."},
+    {"id": "tech-05", "category": "tech", "spoken": "Parse the JSON response in TypeScript and log any errors to Sentry.", "expected": "Parse the JSON response in TypeScript and log any errors to Sentry."},
+    {"id": "tech-06", "category": "tech", "spoken": "The Swift UI view uses Core ML to run the model on the neural engine.", "expected": "The SwiftUI view uses Core ML to run the model on the Neural Engine."},
+
+    {"id": "fix-01", "category": "self-correction", "spoken": "Let's meet at three, no wait, four PM on Friday.", "expected": "Let's meet at 4 PM on Friday."},
+    {"id": "fix-02", "category": "self-correction", "spoken": "Send the file to Ravi, sorry, I mean Anjali.", "expected": "Send the file to Anjali."},
+    {"id": "fix-03", "category": "self-correction", "spoken": "The budget is fifty thousand, actually make that sixty thousand dollars.", "expected": "The budget is $60,000."},
+    {"id": "fix-04", "category": "self-correction", "spoken": "We need to fix the login page, scratch that, the signup page first.", "expected": "We need to fix the signup page first."},
+    {"id": "fix-05", "category": "self-correction", "spoken": "Book a table for four, um, no, for six people at seven thirty.", "expected": "Book a table for six people at 7:30."},
+    {"id": "fix-06", "category": "self-correction", "spoken": "The deadline is Tuesday, I mean Wednesday the twelfth.", "expected": "The deadline is Wednesday the 12th."},
+
+    {"id": "list-01", "category": "list", "spoken": "For the trip I need to pack three things. First my passport. Second my laptop charger. Third the travel adapter.", "expected": "For the trip I need to pack three things:\n\n1. My passport\n2. My laptop charger\n3. The travel adapter"},
+    {"id": "list-02", "category": "list", "spoken": "Shopping list: milk, eggs, bread, bananas, and coffee.", "expected": "Shopping list:\n\n- Milk\n- Eggs\n- Bread\n- Bananas\n- Coffee"},
+    {"id": "list-03", "category": "list", "spoken": "The release has three steps. One, run the tests. Two, build the app. Three, upload it to TestFlight.", "expected": "The release has three steps:\n\n1. Run the tests\n2. Build the app\n3. Upload it to TestFlight"},
+    {"id": "list-04", "category": "list", "spoken": "Action items from today. Number one, Siobhan updates the roadmap. Number two, Ravi fixes the crash. Number three, I write the release notes.", "expected": "Action items from today:\n\n1. Siobhan updates the roadmap\n2. Ravi fixes the crash\n3. I write the release notes"},
+    {"id": "list-05", "category": "list", "spoken": "Put this in bullet points. The app starts faster. Dictation pastes reliably. Meetings save both sides.", "expected": "- The app starts faster\n- Dictation pastes reliably\n- Meetings save both sides"},
+    {"id": "list-06", "category": "list", "spoken": "My priorities this week are first finishing the quality report, second reviewing the pull requests, and third planning the next sprint.", "expected": "My priorities this week are:\n\n1. Finishing the quality report\n2. Reviewing the pull requests\n3. Planning the next sprint"}
+  ]
+}

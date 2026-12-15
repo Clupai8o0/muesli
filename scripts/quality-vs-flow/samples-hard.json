@@ -1,0 +1,239 @@
+{
+ "version": 1,
+ "note": "Hard-terms dictation set: dense jargon, spoken identifiers, numbers, rare names, self-corrections and lists. Read each line at normal, fast and slow pace. Synthetic: no real dictations.",
+ "dictionary": [
+  {
+   "word": "kubectl"
+  },
+  {
+   "word": "Grafana"
+  },
+  {
+   "word": "Prometheus"
+  },
+  {
+   "word": "JSONB"
+  },
+  {
+   "word": "pgvector"
+  },
+  {
+   "word": "tRPC"
+  },
+  {
+   "word": "Zod"
+  },
+  {
+   "word": "Nginx"
+  },
+  {
+   "word": "CoreML"
+  },
+  {
+   "word": "MLX"
+  },
+  {
+   "word": "TestFlight"
+  },
+  {
+   "word": "HIPAA"
+  },
+  {
+   "word": "Oluwaseun"
+  },
+  {
+   "word": "Adeyemi"
+  },
+  {
+   "word": "Saoirse"
+  },
+  {
+   "word": "Tadhg"
+  },
+  {
+   "word": "Xiaoming"
+  },
+  {
+   "word": "Szczepanski"
+  },
+  {
+   "word": "Kowalczyk"
+  },
+  {
+   "word": "Terraform"
+  },
+  {
+   "word": "Kafka"
+  },
+  {
+   "word": "Playwright"
+  },
+  {
+   "word": "Fastify"
+  },
+  {
+   "word": "Prisma"
+  },
+  {
+   "word": "BullMQ"
+  },
+  {
+   "word": "use debounced value",
+   "replacement": "useDebouncedValue"
+  },
+  {
+   "word": "use query",
+   "replacement": "useQuery"
+  },
+  {
+   "word": "test flight",
+   "replacement": "TestFlight"
+  }
+ ],
+ "samples": [
+  {
+   "id": "ht-01",
+   "category": "tech",
+   "spoken": "We should run kubectl rollout restart on the ingress controller, then check the Prometheus alerts in Grafana.",
+   "expected": "We should run kubectl rollout restart on the ingress controller, then check the Prometheus alerts in Grafana."
+  },
+  {
+   "id": "ht-02",
+   "category": "tech",
+   "spoken": "The Postgres query planner skipped the GIN index, so the JSONB lookup fell back to a sequential scan.",
+   "expected": "The Postgres query planner skipped the GIN index, so the JSONB lookup fell back to a sequential scan."
+  },
+  {
+   "id": "ht-03",
+   "category": "tech",
+   "spoken": "Our RAG pipeline chunks the PDFs, embeds them with a sentence transformer, and stores the vectors in pgvector.",
+   "expected": "Our RAG pipeline chunks the PDFs, embeds them with a sentence transformer, and stores the vectors in pgvector."
+  },
+  {
+   "id": "ht-04",
+   "category": "tech",
+   "spoken": "The WebSocket handshake fails behind Cloudflare because the Nginx proxy strips the Upgrade header.",
+   "expected": "The WebSocket handshake fails behind Cloudflare because the Nginx proxy strips the Upgrade header."
+  },
+  {
+   "id": "ht-05",
+   "category": "tech",
+   "spoken": "Validate the tRPC input with Zod, then cache the response in Redis with a sixty second TTL.",
+   "expected": "Validate the tRPC input with Zod, then cache the response in Redis with a 60 second TTL."
+  },
+  {
+   "id": "ht-06",
+   "category": "tech",
+   "spoken": "The CoreML encoder runs on the Neural Engine, but the MLX decoder still falls back to the GPU on Ventura.",
+   "expected": "The CoreML encoder runs on the Neural Engine, but the MLX decoder still falls back to the GPU on Ventura."
+  },
+  {
+   "id": "hc-01",
+   "category": "code",
+   "spoken": "Wrap the search input in use debounced value and pass the result to use query.",
+   "expected": "Wrap the search input in useDebouncedValue and pass the result to useQuery."
+  },
+  {
+   "id": "hc-02",
+   "category": "code",
+   "spoken": "Run git rebase dash dash onto main, then git push dash dash force with lease.",
+   "expected": "Run git rebase --onto main, then git push --force-with-lease."
+  },
+  {
+   "id": "hc-03",
+   "category": "code",
+   "spoken": "The config lives in dot env dot local, under the key next public API URL.",
+   "expected": "The config lives in .env.local, under the key NEXT_PUBLIC_API_URL."
+  },
+  {
+   "id": "hc-04",
+   "category": "code",
+   "spoken": "Set max tokens to four thousand ninety six and temperature to zero point two.",
+   "expected": "Set max tokens to 4096 and temperature to 0.2."
+  },
+  {
+   "id": "hn-01",
+   "category": "numbers",
+   "spoken": "The p ninety nine latency went from four hundred milliseconds to one point two seconds after the deploy.",
+   "expected": "The p99 latency went from 400 milliseconds to 1.2 seconds after the deploy."
+  },
+  {
+   "id": "hn-02",
+   "category": "numbers",
+   "spoken": "Ship version two point fourteen point three to TestFlight by Friday at five thirty PM.",
+   "expected": "Ship version 2.14.3 to TestFlight by Friday at 5:30 PM."
+  },
+  {
+   "id": "hn-03",
+   "category": "numbers",
+   "spoken": "We need SOC two and HIPAA sign off before the GDPR review, ideally by Q one.",
+   "expected": "We need SOC 2 and HIPAA sign-off before the GDPR review, ideally by Q1."
+  },
+  {
+   "id": "hm-01",
+   "category": "names",
+   "spoken": "Ask Oluwaseun Adeyemi and Nguyen Thi Hoa to review the pull request.",
+   "expected": "Ask Oluwaseun Adeyemi and Nguyen Thi Hoa to review the pull request."
+  },
+  {
+   "id": "hm-02",
+   "category": "names",
+   "spoken": "Saoirse and Tadhg are presenting first, then Xiaoming Zhou closes the session.",
+   "expected": "Saoirse and Tadhg are presenting first, then Xiaoming Zhou closes the session."
+  },
+  {
+   "id": "hm-03",
+   "category": "names",
+   "spoken": "Send the invoice to Bartholomew Szczepanski at Kowalczyk Logistics.",
+   "expected": "Send the invoice to Bartholomew Szczepanski at Kowalczyk Logistics."
+  },
+  {
+   "id": "hf-01",
+   "category": "self-correction",
+   "spoken": "Deploy to staging at three, no wait, four PM, and ping the on call channel.",
+   "expected": "Deploy to staging at 4 PM, and ping the on-call channel."
+  },
+  {
+   "id": "hf-02",
+   "category": "self-correction",
+   "spoken": "Bump the Terraform provider to version five, scratch that, version six.",
+   "expected": "Bump the Terraform provider to version 6."
+  },
+  {
+   "id": "hf-03",
+   "category": "self-correction",
+   "spoken": "Store the tokens in Redis, actually no, in the Keychain, since they are long lived.",
+   "expected": "Store the tokens in the Keychain, since they are long-lived."
+  },
+  {
+   "id": "hf-04",
+   "category": "self-correction",
+   "spoken": "Um, so the, uh, the Kafka consumer is, like, lagging by about two million messages.",
+   "expected": "The Kafka consumer is lagging by about 2 million messages."
+  },
+  {
+   "id": "hl-01",
+   "category": "list",
+   "spoken": "Before the release we need to do three things. One, rotate the AWS access keys. Two, bump the OpenSSL dependency. Three, rerun the Playwright end to end tests.",
+   "expected": "Before the release we need to do three things:\n\n1. Rotate the AWS access keys\n2. Bump the OpenSSL dependency\n3. Rerun the Playwright end-to-end tests"
+  },
+  {
+   "id": "hl-02",
+   "category": "list",
+   "spoken": "Agenda for the sprint review: first the Kafka consumer lag, second the Terraform drift, third the flaky Jest snapshots.",
+   "expected": "Agenda for the sprint review:\n\n1. The Kafka consumer lag\n2. The Terraform drift\n3. The flaky Jest snapshots"
+  },
+  {
+   "id": "hl-03",
+   "category": "list",
+   "spoken": "Stack for the new service: TypeScript, Fastify, Prisma, Postgres, and BullMQ.",
+   "expected": "Stack for the new service:\n\n- TypeScript\n- Fastify\n- Prisma\n- Postgres\n- BullMQ"
+  },
+  {
+   "id": "hl-04",
+   "category": "list",
+   "spoken": "Bugs to fix today. Number one, the OAuth callback loops. Number two, the CSV export drops UTF eight characters. Number three, the iOS widget shows stale data.",
+   "expected": "Bugs to fix today:\n\n1. The OAuth callback loops\n2. The CSV export drops UTF-8 characters\n3. The iOS widget shows stale data"
+  }
+ ]
+}

@@ -118,6 +118,20 @@ struct CustomWordMatcherApplyTests {
         #expect(result == "talk to Caivex tomorrow")
     }
 
+    @Test("everyday words that share a prefix with a longer entry stay unchanged")
+    func prefixSharingWordsStayUnchanged() {
+        let words = [CustomWord(word: "Firestore", replacement: nil), CustomWord(word: "MonoCode", replacement: nil)]
+        let result = CustomWordMatcher.apply(text: "fix the signup page first, then mono audio", customWords: words)
+        #expect(result == "fix the signup page first, then mono audio")
+    }
+
+    @Test("misheard names of similar length are still corrected")
+    func similarLengthNamesStillCorrected() {
+        let words = [CustomWord(word: "Anirudh", replacement: nil), CustomWord(word: "Raghunathan", replacement: nil)]
+        let result = CustomWordMatcher.apply(text: "Anirud met Priya Radhunathan", customWords: words)
+        #expect(result == "Anirudh met Priya Raghunathan")
+    }
+
     @Test("higher threshold blocks over-eager fuzzy correction")
     func higherThresholdPreventsCorrection() {
         let words = [CustomWord(word: "Caivex", replacement: "Caivex", matchingThreshold: 0.92)]
