@@ -352,6 +352,13 @@ meeting, or iPhone meeting record.
 - Sync/tombstone bookkeeping: `updated_at`, `deleted_at`, `cloud_*`,
   `last_synced_at`, `sync_dirty`
 
+Completion without a new retained recording preserves `saved_recording_path`.
+Resumed audio is concatenated into a new playable file using bounded PCM decoding;
+the earlier file remains untouched. If concatenation fails, the earlier path stays
+attached and the separately saved continuation's location is reported. Local
+`.recovery.json` references optionally carry `previousRecordingPath` so declining
+a deferred retention prompt restores the earlier clip, including after relaunch;
+older references decode with this field absent. These paths remain local-only.
 
 New locally created meetings use `notes_layout_version = 1`: `manual_notes`
 is the editable user document (including inline image references), and

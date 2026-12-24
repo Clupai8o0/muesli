@@ -1540,6 +1540,90 @@ struct MeetingsNavigationTests {
         #expect(failed.error != nil)
     }
 
+    @Test("resumed recording fallback retains the earlier path and separately saves the continuation")
+    func resumedRecordingFallbackKeepsEarlierPath() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let prior = root.appendingPathComponent("prior.wav")
+        try Data("prior audio".utf8).write(to: prior)
+        let continuation = root.appendingPathComponent("continuation.wav")
+        let request = MeetingRecordingSaveRequest(
+            tempURL: continuation, meetingTitle: "Resumed", startedAt: Date(), supportDirectory: root,
+            fileFormat: .m4a, previousRecordingURL: prior
+        )
+        let prepared = await MuesliController.prepareRecoverableMeetingRecording(request, save: { request in
+            if request.previousRecordingURL != nil {
+                return PreparedMeetingRecordingSave(path: nil, error: .failedToSaveRecording(underlying: CocoaError(.fileReadCorruptFile)))
+            }
+            return PreparedMeetingRecordingSave(path: continuation.path, error: nil)
+        })
+        #expect(prepared.path == prior.path)
+        #expect(prepared.error?.localizedDescription.contains(continuation.path) == true)
+        #expect(try Data(contentsOf: prior) == Data("prior audio".utf8))
+    }
+
+    @Test("deferred resumed retention never publishes an unapproved separate fallback")
+    func deferredResumeDoesNotSaveSeparateFallback() async throws {
+        let prior = FileManager.default.temporaryDirectory.appendingPathComponent("prior-\(UUID().uuidString).wav")
+        try Data("prior audio".utf8).write(to: prior)
+        defer { try? FileManager.default.removeItem(at: prior) }
+        let request = MeetingRecordingSaveRequest(
+            tempURL: URL(fileURLWithPath: "/unused.wav"), meetingTitle: "Resumed", startedAt: Date(),
+            supportDirectory: prior.deletingLastPathComponent(), fileFormat: .m4a,
+            previousRecordingURL: prior, allowsSeparateFallback: false
+        )
+        let prepared = await MuesliController.prepareRecoverableMeetingRecording(request, save: { request in
+            #expect(request.previousRecordingURL == prior)
+            return PreparedMeetingRecordingSave(path: nil, error: .failedToSaveRecording(underlying: CocoaError(.fileReadCorruptFile)))
+        })
+        #expect(prepared.path == prior.path)
+        #expect(prepared.error != nil)
+    }
+
+    @Test("combined recording recovery supersedes its earlier clip after an interrupted attachment")
+    func resumedRecordingRecoveryAttachesCombinedClip() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let recordings = support.appendingPathComponent("meeting-recordings", isDirectory: true)
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior-\(UUID().uuidString).wav")
+        let combined = recordings.appendingPathComponent("combined-\(UUID().uuidString).wav")
+        defer {
+            try? FileManager.default.removeItem(at: prior)
+            try? FileManager.default.removeItem(at: combined)
+            try? FileManager.default.removeItem(at: MeetingRecordingRecoveryReference.url(for: combined))
+        }
+        try Data("prior audio".utf8).write(to: prior)
+        try Data("combined audio".utf8).write(to: combined)
+        let start = Date()
+        let id = try store.insertMeeting(title: "Resumed", calendarEventID: nil, startTime: start, endTime: start,
+            rawTranscript: "Prior", formattedNotes: "Notes", micAudioPath: nil, systemAudioPath: nil, savedRecordingPath: prior.path)
+        _ = try store.prepareMeetingForResume(id: id)
+        let meeting = try #require(try store.meeting(id: id))
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: combined.path, previousRecordingPath: prior.path)
+
+        controller.recoverRetainedMeetingRecordings()
+
+        #expect(try store.meeting(id: id)?.savedRecordingPath == combined.path)
+        #expect(try Data(contentsOf: prior) == Data("prior audio".utf8))
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: combined).path))
+    }
+
+    @Test("deferred resumed retention recovery carries the earlier recording path")
+    func resumedRecordingReferencePreservesEarlierPath() throws {
+        let reference = MeetingRecordingRecoveryReference(
+            meetingID: 1, startTime: "date", databasePath: "/local", pendingRetentionDecision: true,
+            previousRecordingPath: "/saved/prior.wav"
+        )
+        let decoded = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: JSONEncoder().encode(reference))
+        #expect(decoded.previousRecordingPath == "/saved/prior.wav")
+        let legacy = Data(#"{"meetingID":1,"startTime":"date","databasePath":"/local"}"#.utf8)
+        #expect(try JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: legacy).previousRecordingPath == nil)
+    }
+
     @Test("retranscribe status is unchanged before processing starts")
     func retranscribeStatusIsUnchangedBeforeProcessingStarts() {
         #expect(MuesliController.retranscriptionFailureStatus(

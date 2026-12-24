@@ -10,12 +10,14 @@ struct MeetingRecordingRecoveryReference: Codable {
     let databasePath: String
     /// Older references omit this field and retain their original behavior.
     var pendingRetentionDecision: Bool? = nil
+    var previousRecordingPath: String? = nil
 
-    init(meetingID: Int64, startTime: String, databasePath: String, pendingRetentionDecision: Bool? = nil) {
+    init(meetingID: Int64, startTime: String, databasePath: String, pendingRetentionDecision: Bool? = nil, previousRecordingPath: String? = nil) {
         self.meetingID = meetingID
         self.startTime = startTime
         self.databasePath = databasePath
         self.pendingRetentionDecision = pendingRetentionDecision
+        self.previousRecordingPath = previousRecordingPath
     }
 
     init(from decoder: Decoder) throws {
@@ -23,6 +25,7 @@ struct MeetingRecordingRecoveryReference: Codable {
         meetingID = try values.decode(Int64.self, forKey: .meetingID)
         startTime = try values.decode(String.self, forKey: .startTime)
         databasePath = try values.decode(String.self, forKey: .databasePath)
+        previousRecordingPath = try values.decodeIfPresent(String.self, forKey: .previousRecordingPath)
         if !values.contains(.pendingRetentionDecision) {
             pendingRetentionDecision = nil
         } else if try values.decodeNil(forKey: .pendingRetentionDecision) {
@@ -223,12 +226,14 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
         }
     }
 
+    @concurrent
     static func persistTemporaryRecordingAsync(
         from tempURL: URL,
         meetingTitle: String,
         startedAt: Date,
         supportDirectory: URL,
-        fileFormat: MeetingRecordingFileFormat = .m4a
+        fileFormat: MeetingRecordingFileFormat = .m4a,
+        appendingTo previousRecordingURL: URL? = nil
     ) async throws -> URL {
         _ = try WavWriter.repairIncrementalWAV(at: tempURL)
         guard let source = try? AVAudioFile(forReading: tempURL),
@@ -241,6 +246,13 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
             )
         }
 
+        let sourceURL = try previousRecordingURL.map {
+            try concatenateRecordings([$0, tempURL])
+        } ?? tempURL
+        defer {
+            if sourceURL != tempURL { try? FileManager.default.removeItem(at: sourceURL) }
+        }
+
         let recordingsDirectory = supportDirectory
             .appendingPathComponent("meeting-recordings", isDirectory: true)
         try FileManager.default.createDirectory(
@@ -249,24 +261,45 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
         )
 
         let destinationURL = recordingsDirectory.appendingPathComponent(
-            "\(fileNamePrefix(for: startedAt, title: meetingTitle)).\(fileFormat.fileExtension)"
+            "\(UUID().uuidString)-\(fileNamePrefix(for: startedAt, title: meetingTitle)).\(fileFormat.fileExtension)"
         )
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try FileManager.default.removeItem(at: destinationURL)
-        }
         switch fileFormat {
         case .m4a:
             do {
-                try await transcodeWAVToM4AAsync(sourceURL: tempURL, destinationURL: destinationURL)
-                try FileManager.default.removeItem(at: tempURL)
+                try await transcodeWAVToM4AAsync(sourceURL: sourceURL, destinationURL: destinationURL)
             } catch {
                 try? FileManager.default.removeItem(at: destinationURL)
                 throw error
             }
         case .wav:
-            try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+            try FileManager.default.moveItem(at: sourceURL, to: destinationURL)
+        }
+        if sourceURL != tempURL || fileFormat == .m4a {
+            try? FileManager.default.removeItem(at: tempURL)
         }
         return destinationURL
+    }
+
+    /// Reuse the bounded PCM reader to decode/resample WAV and compressed clips
+    /// without holding a second whole-call buffer in memory.
+    private static func concatenateRecordings(_ urls: [URL]) throws -> URL {
+        let writer = try MeetingRecordingWriter()
+        defer { writer.cancel() }
+        var frame: Int64 = 0
+        for url in urls {
+            let reader = try DiarizationPCMWindowReader(url: url, seconds: 1)
+            while let window = try reader.next() {
+                guard window.samples.allSatisfy(\.isFinite),
+                      frame + Int64(window.samples.count) <= Int64(UInt32.max - 36) / 2 else {
+                    throw CocoaError(.fileReadTooLarge)
+                }
+                let samples = window.samples.map { Int16(max(-32768, min(32767, $0 * 32768)).rounded()) }
+                try writer.appendMicrophone(samples, startFrame: frame)
+                frame += Int64(samples.count)
+            }
+        }
+        guard let result = try writer.finishMicrophone() else { throw CocoaError(.fileReadCorruptFile) }
+        return result
     }
 
     private func append(_ samples: [Int16], toMic: Bool) {

@@ -338,6 +338,8 @@ struct MeetingRecordingSaveRequest: Sendable {
     let startedAt: Date
     let supportDirectory: URL
     let fileFormat: MeetingRecordingFileFormat
+    var previousRecordingURL: URL? = nil
+    var allowsSeparateFallback = true
 }
 
 enum MeetingRecordingSavePlan {
@@ -9820,6 +9822,9 @@ public final class MuesliController: NSObject {
             var earlyRecordingSave: PreparedMeetingRecordingSave?
             var deferredRetentionDecision = false
             let recoveryMeeting = liveMeetingID.flatMap { self.meeting(id: $0) }
+            let previousRecordingPath = liveMeetingID.flatMap {
+                self.pendingResumePriorTranscript[$0] != nil ? recoveryMeeting?.savedRecordingPath : nil
+            }
             do {
                 sessionToStop.flushScreenRecordingAudio()
                 await self.visualMemory.stopRecording()
@@ -9851,14 +9856,18 @@ public final class MuesliController: NSObject {
                     let prepared = await Self.prepareRecoverableMeetingRecording(MeetingRecordingSaveRequest(
                         tempURL: url, meetingTitle: title, startedAt: Date(),
                         supportDirectory: self.configStore.supportDirectory(),
-                        fileFormat: self.config.resolvedMeetingRecordingFileFormat
+                        fileFormat: self.config.resolvedMeetingRecordingFileFormat,
+                        previousRecordingURL: previousRecordingPath.map { URL(fileURLWithPath: $0) },
+                        allowsSeparateFallback: !deferredRetentionDecision
                     ))
                     earlyRecordingSave = prepared
+                    if prepared.error != nil { deferredRetentionDecision = false }
                     if let id = liveMeetingID, let path = prepared.path {
                         do {
                             guard let recoveryMeeting else { throw CocoaError(.fileReadUnknown) }
                             try self.preserveMeetingRecordingReference(meeting: recoveryMeeting, path: path,
-                                pendingRetentionDecision: deferredRetentionDecision)
+                                pendingRetentionDecision: deferredRetentionDecision,
+                                previousRecordingPath: previousRecordingPath)
                         } catch {
                             // Keep the audio and continue ASR even if both storage
                             // mechanisms are unavailable; give the user its location.
@@ -9895,7 +9904,8 @@ public final class MuesliController: NSObject {
                 }
                 completedMeetingID = persistenceResult.meetingID
                 if deferredRetentionDecision, let path = preparedRecordingSave.path {
-                    self.scheduleDeferredMeetingRecordingDecision(id: persistenceResult.meetingID, path: path, title: result.title)
+                    self.scheduleDeferredMeetingRecordingDecision(id: persistenceResult.meetingID, path: path, title: result.title,
+                        previousRecordingPath: previousRecordingPath)
                 }
                 analytics?.finish(persistenceResult.recordingSaveError == nil ? .success : .partial,
                     fields: [.saved: .yes])
@@ -10265,7 +10275,8 @@ public final class MuesliController: NSObject {
                     meetingTitle: request.meetingTitle,
                     startedAt: request.startedAt,
                     supportDirectory: request.supportDirectory,
-                    fileFormat: request.fileFormat
+                    fileFormat: request.fileFormat,
+                    appendingTo: request.previousRecordingURL
                 )
                 return PreparedMeetingRecordingSave(path: outputURL.path, error: nil)
             } catch {
@@ -10285,13 +10296,35 @@ public final class MuesliController: NSObject {
             await prepareMeetingRecordingSave(.save($0))
         }
     ) async -> PreparedMeetingRecordingSave {
-        let prepared = await save(request)
-        guard prepared.path == nil, prepared.error != nil, request.fileFormat != .wav else { return prepared }
-        let fallback = await save(MeetingRecordingSaveRequest(
-            tempURL: request.tempURL, meetingTitle: request.meetingTitle,
-            startedAt: request.startedAt, supportDirectory: request.supportDirectory, fileFormat: .wav
-        ))
-        return fallback
+        var prepared = await save(request)
+        if prepared.path == nil, prepared.error != nil, request.fileFormat != .wav {
+            prepared = await save(MeetingRecordingSaveRequest(
+                tempURL: request.tempURL, meetingTitle: request.meetingTitle,
+                startedAt: request.startedAt, supportDirectory: request.supportDirectory, fileFormat: .wav,
+                previousRecordingURL: request.previousRecordingURL,
+                allowsSeparateFallback: request.allowsSeparateFallback
+            ))
+        }
+        guard prepared.path == nil, prepared.error != nil, let previous = request.previousRecordingURL else { return prepared }
+        // If decoding/concatenation fails, keep the earlier playable reference
+        // and publish the continuation separately rather than discard either take.
+        let continuation: PreparedMeetingRecordingSave
+        if request.allowsSeparateFallback {
+            continuation = await save(MeetingRecordingSaveRequest(
+                tempURL: request.tempURL, meetingTitle: request.meetingTitle,
+                startedAt: request.startedAt, supportDirectory: request.supportDirectory, fileFormat: .wav
+            ))
+        } else {
+            continuation = .none
+        }
+        let message = continuation.path.map { "The continuation was saved separately at \($0)." }
+            ?? "The continuation could not be saved."
+        fputs("[muesli-native] resumed recording could not be combined; preserving available recordings\n", stderr)
+        return PreparedMeetingRecordingSave(
+            path: FileManager.default.fileExists(atPath: previous.path) ? previous.path : continuation.path,
+            error: .failedToSaveRecording(underlying: NSError(domain: "MeetingRecordingWriter", code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "Could not combine resumed audio. \(message)"]))
+        )
     }
 
     /// Capture errors must remain visible even when there is no file to ask about.
@@ -10326,15 +10359,16 @@ public final class MuesliController: NSObject {
         }
     }
 
-    func preserveMeetingRecordingReference(meeting: MeetingRecord, path: String, pendingRetentionDecision: Bool = false) throws {
+    func preserveMeetingRecordingReference(meeting: MeetingRecord, path: String, pendingRetentionDecision: Bool = false, previousRecordingPath: String? = nil) throws {
         try MeetingRecordingRecoveryReference(
             meetingID: meeting.id, startTime: meeting.startTime,
             databasePath: dictationStore.resolvedDatabaseURL.standardizedFileURL.path,
-            pendingRetentionDecision: pendingRetentionDecision
+            pendingRetentionDecision: pendingRetentionDecision,
+            previousRecordingPath: previousRecordingPath
         ).write(beside: URL(fileURLWithPath: path))
     }
 
-    private func scheduleDeferredMeetingRecordingDecision(id: Int64, path: String, title: String) {
+    private func scheduleDeferredMeetingRecordingDecision(id: Int64, path: String, title: String, previousRecordingPath: String? = nil) {
         Task { @MainActor [weak self] in
             guard let self, self.meeting(id: id)?.savedRecordingPath == path else { return }
             let keep = await self.promptToSaveMeetingRecording(for: title)
@@ -10348,7 +10382,7 @@ public final class MuesliController: NSObject {
                     let deleteFile = try self.shouldDeleteSavedMeetingRecording(at: path, excluding: id)
                     // If interrupted before deletion, the recovery reference restores
                     // the file and its unanswered decision on the next launch.
-                    try self.dictationStore.updateMeetingSavedRecordingPath(id: id, path: nil)
+                    try self.dictationStore.updateMeetingSavedRecordingPath(id: id, path: previousRecordingPath)
                     do {
                         if deleteFile { try self.deleteSavedMeetingRecording(at: path) }
                     } catch {
@@ -10393,6 +10427,7 @@ public final class MuesliController: NSObject {
                 // Only a reachable newer recording supersedes verified recovery
                 // audio. Unknown I/O failures keep the reference for another launch.
                 if let existingPath = meeting.savedRecordingPath, !existingPath.isEmpty,
+                   existingPath != reference.previousRecordingPath,
                    URL(fileURLWithPath: existingPath).resolvingSymlinksInPath() != URL(fileURLWithPath: recordingPath).resolvingSymlinksInPath() {
                     do {
                         let existingURL = URL(fileURLWithPath: existingPath).resolvingSymlinksInPath()
@@ -10403,7 +10438,8 @@ public final class MuesliController: NSObject {
                         // only after that database write succeeds.
                         try dictationStore.updateMeetingSavedRecordingPath(id: meeting.id, path: recordingPath)
                         if reference.pendingRetentionDecision == true {
-                            scheduleDeferredMeetingRecordingDecision(id: meeting.id, path: recordingPath, title: meeting.title)
+                            scheduleDeferredMeetingRecordingDecision(id: meeting.id, path: recordingPath, title: meeting.title,
+                                previousRecordingPath: reference.previousRecordingPath)
                         } else {
                             try FileManager.default.removeItem(at: referenceURL)
                         }
@@ -10414,7 +10450,8 @@ public final class MuesliController: NSObject {
                 }
                 try dictationStore.updateMeetingSavedRecordingPath(id: meeting.id, path: recordingPath)
                 if reference.pendingRetentionDecision == true {
-                    scheduleDeferredMeetingRecordingDecision(id: meeting.id, path: recordingPath, title: meeting.title)
+                    scheduleDeferredMeetingRecordingDecision(id: meeting.id, path: recordingPath, title: meeting.title,
+                        previousRecordingPath: reference.previousRecordingPath)
                 } else {
                     try FileManager.default.removeItem(at: referenceURL)
                 }

@@ -214,6 +214,98 @@ struct MeetingRecordingWriterTests {
         #expect(try readMonoPCM16WAVSamples(from: savedURL) == [1200, -800, 400])
     }
 
+    @Test("publishing the same meeting twice never replaces the earlier recording")
+    func publicationKeepsEarlierRecordingOnNameCollision() async throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let startedAt = Date(timeIntervalSince1970: 1_711_000_000)
+        var recordings: [URL] = []
+        for sample: Int16 in [1200, 2400] {
+            let writer = try MeetingRecordingWriter()
+            writer.appendMic([sample])
+            let source = try #require(writer.stop())
+            recordings.append(try await MeetingRecordingWriter.persistTemporaryRecordingAsync(
+                from: source, meetingTitle: "Same Meeting", startedAt: startedAt,
+                supportDirectory: root, fileFormat: .wav
+            ))
+        }
+
+        #expect(recordings[0] != recordings[1])
+        #expect(try readMonoPCM16WAVSamples(from: recordings[0]) == [1200])
+        #expect(try readMonoPCM16WAVSamples(from: recordings[1]) == [2400])
+    }
+
+    @Test("resumed publication concatenates retained audio without changing the earlier file")
+    func resumedPublicationKeepsBothSegments() async throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let originalWriter = try MeetingRecordingWriter()
+        originalWriter.appendMic([1200, -800, 400])
+        let original = try #require(originalWriter.stop())
+        defer { try? FileManager.default.removeItem(at: original) }
+        let originalBytes = try Data(contentsOf: original)
+        let continuationWriter = try MeetingRecordingWriter()
+        continuationWriter.appendMic([2400, -1600])
+        let continuation = try #require(continuationWriter.stop())
+
+        let saved = try await MeetingRecordingWriter.persistTemporaryRecordingAsync(
+            from: continuation, meetingTitle: "Resumed", startedAt: Date(),
+            supportDirectory: root, fileFormat: .wav, appendingTo: original
+        )
+
+        #expect(try readMonoPCM16WAVSamples(from: saved) == [1200, -800, 400, 2400, -1600])
+        #expect(try Data(contentsOf: original) == originalBytes)
+        #expect(!FileManager.default.fileExists(atPath: continuation.path))
+    }
+
+    @Test("resumed publication decodes a retained M4A before appending WAV audio")
+    func resumedPublicationAppendsToM4A() async throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = try MeetingRecordingWriter()
+        writer.appendMic(Array(repeating: Int16(1200), count: 16_000))
+        let original = try await MeetingRecordingWriter.persistTemporaryRecordingAsync(
+            from: try #require(writer.stop()), meetingTitle: "Original", startedAt: Date(), supportDirectory: root
+        )
+        let originalBytes = try Data(contentsOf: original)
+        let continuationWriter = try MeetingRecordingWriter()
+        continuationWriter.appendMic([2400, -1600])
+
+        let combined = try await MeetingRecordingWriter.persistTemporaryRecordingAsync(
+            from: try #require(continuationWriter.stop()), meetingTitle: "Resumed", startedAt: Date(),
+            supportDirectory: root, fileFormat: .wav, appendingTo: original
+        )
+        let samples = try readMonoPCM16WAVSamples(from: combined)
+        #expect(samples.count >= 16_002)
+        #expect(Array(samples.suffix(2)) == [2400, -1600])
+        #expect(samples.dropLast(2).contains { abs(Int($0)) > 500 })
+        #expect(try Data(contentsOf: original) == originalBytes)
+    }
+
+    @Test("failed resumed publication leaves both source files intact")
+    func failedResumedPublicationPreservesSources() async throws {
+        let root = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = root.appendingPathComponent("unreadable.wav")
+        let originalBytes = Data("invalid audio".utf8)
+        try originalBytes.write(to: original)
+        let writer = try MeetingRecordingWriter()
+        writer.appendMic([1200, -800])
+        let continuation = try #require(writer.stop())
+        defer { try? FileManager.default.removeItem(at: continuation) }
+        let continuationBytes = try Data(contentsOf: continuation)
+
+        await #expect(throws: (any Error).self) {
+            try await MeetingRecordingWriter.persistTemporaryRecordingAsync(
+                from: continuation, meetingTitle: "Resumed", startedAt: Date(),
+                supportDirectory: root, fileFormat: .wav, appendingTo: original
+            )
+        }
+
+        #expect(try Data(contentsOf: original) == originalBytes)
+        #expect(try Data(contentsOf: continuation) == continuationBytes)
+    }
+
     @Test("persistTemporaryRecording transcodes to M4A by default")
     func persistTemporaryRecordingTranscodesToM4AByDefault() async throws {
         let writer = try MeetingRecordingWriter()
