@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CloudKit
 import CoreAudio
+import FluidAudio
 import Foundation
 import Sparkle
 import TelemetryDeck
@@ -2483,6 +2484,56 @@ public final class MuesliController: NSObject {
     private func isCurrentLiveMeetingTranscriptSession(ownerID: Int64, generation: UUID) -> Bool {
         appState.liveMeetingTranscriptOwnerID == ownerID
             && liveMeetingTranscriptGeneration == generation
+    }
+
+    func meetingTranscriptCheckpointHandler(session: MeetingSession, meetingID: Int64, generation: UUID) -> ([SpeechSegment], String) async -> Void {
+        { [weak self, weak session] segments, speaker in
+            await MainActor.run { [weak self, weak session] in
+                guard let self else { return }
+                let isCurrentSession = self.isCurrentLiveMeetingTranscriptSession(ownerID: meetingID, generation: generation)
+                // A new capture may own the live view while this meeting's
+                // final chunks are still being transcribed after Stop.
+                guard isCurrentSession || self.meeting(id: meetingID)?.status == .processing else { return }
+                let liveTranscriptStart = session?.startTime ?? Date()
+                let liveTranscriptCalendar = Calendar(identifier: .gregorian)
+                let entries = segments.compactMap { segment -> LiveTranscriptCheckpointEntry? in
+                    let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { return nil }
+                    let timestampDate = liveTranscriptStart.addingTimeInterval(segment.start)
+                    let components = liveTranscriptCalendar.dateComponents([.hour, .minute, .second], from: timestampDate)
+                    let timestamp = String(
+                        format: "%02d:%02d:%02d",
+                        components.hour ?? 0,
+                        components.minute ?? 0,
+                        components.second ?? 0
+                    )
+                    return LiveTranscriptCheckpointEntry(
+                        timestampLabel: timestamp,
+                        speaker: speaker,
+                        startSeconds: segment.start,
+                        endSeconds: segment.end,
+                        text: text
+                    )
+                }
+                guard !entries.isEmpty else { return }
+                do {
+                    try self.dictationStore.appendLiveTranscriptCheckpoints(meetingID: meetingID, entries: entries)
+                } catch {
+                    fputs("[muesli-native] failed to checkpoint live transcript for meeting \(meetingID): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+                }
+                guard isCurrentSession else { return }
+                self.noteMeetingTranscriptActivity()
+                // Live view is arrival-order closed captions. Recovery reads checkpoints sorted
+                // by segment timestamps, so the durable fallback stays temporally ordered.
+                let lines = entries.map { "[\($0.timestampLabel)] \($0.speaker): \($0.text)" }
+                self.appState.liveMeetingTranscript += lines.joined(separator: "\n") + "\n"
+                self.indicator.updateMeetingTranscript(
+                    transcript: self.appState.liveMeetingTranscript,
+                    partialYou: self.appState.liveMeetingPartialYou,
+                    partialOthers: self.appState.liveMeetingPartialOthers
+                )
+            }
+        }
     }
 
     private func refreshContributionMilestonePrompt(totalWords: Int, totalMeetings: Int) {
@@ -9080,52 +9131,8 @@ public final class MuesliController: NSObject {
                         return self.liveMeetingTitle(id: meetingID)
                     }
                 }
-                meetingSession.onChunkTranscribed = { [weak self, weak meetingSession] segments, speaker in
-                    Task { @MainActor [weak self, weak meetingSession] in
-                        guard let self else { return }
-                        guard self.isCurrentLiveMeetingTranscriptSession(
-                            ownerID: meetingID,
-                            generation: transcriptGeneration
-                        ) else { return }
-                        let liveTranscriptStart = meetingSession?.startTime ?? Date()
-                        let liveTranscriptCalendar = Calendar(identifier: .gregorian)
-                        let entries = segments.compactMap { segment -> LiveTranscriptCheckpointEntry? in
-                            let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !text.isEmpty else { return nil }
-                            let timestampDate = liveTranscriptStart.addingTimeInterval(segment.start)
-                            let components = liveTranscriptCalendar.dateComponents([.hour, .minute, .second], from: timestampDate)
-                            let timestamp = String(
-                                format: "%02d:%02d:%02d",
-                                components.hour ?? 0,
-                                components.minute ?? 0,
-                                components.second ?? 0
-                            )
-                            return LiveTranscriptCheckpointEntry(
-                                timestampLabel: timestamp,
-                                speaker: speaker,
-                                startSeconds: segment.start,
-                                endSeconds: segment.end,
-                                text: text
-                            )
-                        }
-                        guard !entries.isEmpty else { return }
-                        self.noteMeetingTranscriptActivity()
-                        do {
-                            try self.dictationStore.appendLiveTranscriptCheckpoints(meetingID: meetingID, entries: entries)
-                        } catch {
-                            fputs("[muesli-native] failed to checkpoint live transcript for meeting \(meetingID): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
-                        }
-                        // Live view is arrival-order closed captions. Recovery reads checkpoints sorted
-                        // by segment timestamps, so the durable fallback stays temporally ordered.
-                        let lines = entries.map { "[\($0.timestampLabel)] \($0.speaker): \($0.text)" }
-                        self.appState.liveMeetingTranscript += lines.joined(separator: "\n") + "\n"
-                        self.indicator.updateMeetingTranscript(
-                            transcript: self.appState.liveMeetingTranscript,
-                            partialYou: self.appState.liveMeetingPartialYou,
-                            partialOthers: self.appState.liveMeetingPartialOthers
-                        )
-                    }
-                }
+                meetingSession.onChunkTranscribed = meetingTranscriptCheckpointHandler(
+                    session: meetingSession, meetingID: meetingID, generation: transcriptGeneration)
                 meetingSession.onPartialTranscript = { [weak self] speaker, tail in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
