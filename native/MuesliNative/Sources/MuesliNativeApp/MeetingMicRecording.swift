@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreAudio
 import Foundation
 import os
@@ -996,15 +997,27 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
     }
 
     private static func makeSystemDefaultRecorder() -> MeetingMicRecording {
-        StreamingMeetingMicRecorderAdapter(
-            recorder: StreamingMicRecorder(
-                directoryName: "muesli-meeting-mic",
-                recoversFromInputConfigurationChanges: true,
-                // This outer recorder owns route recovery. A child restart can
-                // itself emit another configuration-change notification and
-                // create an unbounded aggregate-device rebuild loop.
-                observesInputConfigurationChanges: false
-            ),
+        testing_makeSystemDefaultRecorder()
+    }
+
+    static func testing_makeSystemDefaultRecorder(
+        directoryName: String = "muesli-meeting-mic",
+        configChangeSettleDelay: TimeInterval = 1.5,
+        makeEngine: @escaping () -> AVAudioEngine = { AVAudioEngine() }
+    ) -> MeetingMicRecording {
+        let recorder = StreamingMicRecorder(
+            directoryName: directoryName,
+            recoversFromInputConfigurationChanges: true,
+            // This outer recorder owns route recovery. A child restart can
+            // itself emit another configuration-change notification and
+            // create an unbounded aggregate-device rebuild loop; report the
+            // stopped graph once so the outer recorder runs a bounded handoff.
+            reportsInputConfigurationChangesAsFailure: true,
+            makeEngine: makeEngine
+        )
+        recorder.configChangeSettleDelay = configChangeSettleDelay
+        return StreamingMeetingMicRecorderAdapter(
+            recorder: recorder,
             kind: .systemDefaultStreaming
         )
     }
@@ -1016,7 +1029,7 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
                 fallback: StreamingMicRecorder(
                     directoryName: "muesli-meeting-mic-app-scoped-fallback",
                     recoversFromInputConfigurationChanges: true,
-                    observesInputConfigurationChanges: false
+                    reportsInputConfigurationChangesAsFailure: true
                 )
             ),
             kind: .appScopedAudioQueue

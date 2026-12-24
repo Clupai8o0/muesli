@@ -1,3 +1,5 @@
+import AudioGraphTestSupport
+import AVFoundation
 import CoreAudio
 import Foundation
 import Testing
@@ -1541,6 +1543,119 @@ struct RouteAwareMeetingMicRecorderTests {
 
         #expect(created == 0)
         #expect(initial.stopCalls == 0)
+        recorder.cancel()
+        recorder.waitForQuiescence()
+    }
+
+    @Test("same-device engine configuration change hands off without restarting child in place")
+    func sameDeviceConfigurationChangeHandsOffWithoutChildRestart() async throws {
+        let route = DefaultInputRoute(defaultInputDeviceID: 90)
+        let initialEngine = MuesliFaultInjectingAudioEngine()
+        let directory = "muesli-meeting-mic-config-change-\(UUID().uuidString)"
+        defer {
+            try? FileManager.default.removeItem(
+                at: FileManager.default.temporaryDirectory.appendingPathComponent(directory)
+            )
+        }
+        let initial = RouteAwareMeetingMicRecorder.testing_makeSystemDefaultRecorder(
+            directoryName: directory,
+            configChangeSettleDelay: 0,
+            makeEngine: { initialEngine }
+        )
+        let replacement = FakeMeetingMicRecorder(kind: .systemDefaultStreaming)
+        var created = 0
+        let recorder = RouteAwareMeetingMicRecorder(
+            systemDefaultRecorder: initial,
+            systemDefaultRecorderFactory: {
+                created += 1
+                return replacement
+            },
+            routeSnapshotProvider: { route.snapshot() },
+            handoffTimeout: 1,
+            handoffTimeoutScheduler: disabledMeetingMicHandoffTimeoutScheduler
+        )
+        let delivered = OSAllocatedUnfairLock(initialState: [[Int16]]())
+        let outcomes = OSAllocatedUnfairLock(initialState: [MeetingMicHandoffOutcome]())
+        recorder.onRawPCMSamples = { audio in delivered.withLock { $0.append(audio.samples) } }
+        recorder.onHandoffOutcome = { outcome in outcomes.withLock { $0.append(outcome) } }
+
+        try recorder.start()
+        #expect(initialEngine.isRunning)
+        #expect(initialEngine.hasInstalledTap)
+
+        // AirPods switch A2DP -> HFP on the same AudioObjectID: defaultInputDeviceID stays 90.
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: initialEngine)
+
+        try await waitUntil { replacement.startCalls == 1 }
+        #expect(created == 1)
+        #expect(initialEngine.operations.filter { $0 == "start" }.count == 1)
+        #expect(!initialEngine.isRunning)
+        #expect(!initialEngine.hasInstalledTap)
+
+        replacement.emit([11, 12])
+        try await waitUntil { outcomes.withLock { $0 == [.promoted] } }
+        try await waitUntil { delivered.withLock { $0 == [[11, 12]] } }
+        recorder.waitForQuiescence()
+
+        #expect(!recorder.isTerminallyFailedForDebug())
+        #expect(recorder.activeInputDeviceID == 90)
+        recorder.cancel()
+        recorder.waitForQuiescence()
+    }
+
+    @Test("configuration change on pending recovery candidate fails boundedly without a rebuild loop")
+    func configurationChangeOnPendingCandidateDoesNotLoop() async throws {
+        let route = DefaultInputRoute(defaultInputDeviceID: 90)
+        let initialEngine = MuesliFaultInjectingAudioEngine()
+        let candidateEngine = MuesliFaultInjectingAudioEngine()
+        let directory = "muesli-meeting-mic-config-loop-\(UUID().uuidString)"
+        defer {
+            try? FileManager.default.removeItem(
+                at: FileManager.default.temporaryDirectory.appendingPathComponent(directory)
+            )
+        }
+        let initial = RouteAwareMeetingMicRecorder.testing_makeSystemDefaultRecorder(
+            directoryName: directory,
+            configChangeSettleDelay: 0,
+            makeEngine: { initialEngine }
+        )
+        let candidate = RouteAwareMeetingMicRecorder.testing_makeSystemDefaultRecorder(
+            directoryName: directory,
+            configChangeSettleDelay: 0,
+            makeEngine: { candidateEngine }
+        )
+        let factoryCalls = OSAllocatedUnfairLock(initialState: 0)
+        let recorder = RouteAwareMeetingMicRecorder(
+            systemDefaultRecorder: initial,
+            systemDefaultRecorderFactory: {
+                let call = factoryCalls.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                return call == 1 ? candidate : FakeMeetingMicRecorder(kind: .systemDefaultStreaming)
+            },
+            routeSnapshotProvider: { route.snapshot() },
+            handoffTimeout: 1,
+            handoffTimeoutScheduler: disabledMeetingMicHandoffTimeoutScheduler
+        )
+        let outcomes = OSAllocatedUnfairLock(initialState: [MeetingMicHandoffOutcome]())
+        recorder.onHandoffOutcome = { outcome in outcomes.withLock { $0.append(outcome) } }
+
+        try recorder.start()
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: initialEngine)
+        try await waitUntil { candidateEngine.isRunning }
+        recorder.waitForQuiescence()
+
+        // Candidate startup itself triggers a configuration change before producing audio.
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: candidateEngine)
+        try await waitUntil { outcomes.withLock { $0 == [.failed] } }
+        recorder.waitForQuiescence()
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(factoryCalls.withLock { $0 } == 1)
+        #expect(initialEngine.operations.filter { $0 == "start" }.count == 1)
+        #expect(candidateEngine.operations.filter { $0 == "start" }.count == 1)
+        #expect(recorder.isTerminallyFailedForDebug())
         recorder.cancel()
         recorder.waitForQuiescence()
     }

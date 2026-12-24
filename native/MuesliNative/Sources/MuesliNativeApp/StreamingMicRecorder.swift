@@ -92,6 +92,7 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
     private let directoryName: String
     private let recoversFromInputConfigurationChanges: Bool
     private let observesInputConfigurationChanges: Bool
+    private let reportsInputConfigurationChangesAsFailure: Bool
     private let graphLock = NSRecursiveLock()
     /// Published independently of graphLock: invalidateForTeardown() must land
     /// even while a worker is blocked in engine startup holding graphLock, so
@@ -136,13 +137,15 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
         directoryName: String = "muesli-meeting-mic",
         recoversFromInputConfigurationChanges: Bool = false,
         observesInputConfigurationChanges: Bool? = nil,
+        reportsInputConfigurationChangesAsFailure: Bool = false,
         makeEngine: @escaping () -> AVAudioEngine = { AVAudioEngine() }
     ) {
         self.directoryName = directoryName
         self.makeEngine = makeEngine
         self.recoversFromInputConfigurationChanges = recoversFromInputConfigurationChanges
+        self.reportsInputConfigurationChangesAsFailure = reportsInputConfigurationChangesAsFailure
         self.observesInputConfigurationChanges = observesInputConfigurationChanges
-            ?? recoversFromInputConfigurationChanges
+            ?? (recoversFromInputConfigurationChanges || reportsInputConfigurationChangesAsFailure)
     }
 
     deinit {
@@ -541,6 +544,7 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
     private func scheduleConfigurationChangeRestart(recordingID: UUID) {
         // On configurationChangeQueue. Each notification resets the settle
         // timer; the restart fires once after the burst quiets.
+        guard configurationChangeObserver != nil else { return }
         configChangeRestartItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             self?.handleEngineConfigurationChange(recordingID: recordingID)
@@ -561,11 +565,28 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
         graphLock.lock()
         defer { graphLock.unlock() }
 
-        guard runState.isRunning else { return }
+        guard runState.isRunning, !isPermanentlyInvalidated else { return }
         let mayRestart = failureLock.withLock {
             $0.activeRecordingID == recordingID && !$0.hasReportedFailure
         }
         guard mayRestart else { return }
+
+        if reportsInputConfigurationChangesAsFailure {
+            fputs("[streaming-mic] engine configuration changed; reporting stop to owner\n", stderr)
+            emitLatency("engine_config_change_reported")
+            bufferedCapture?.close()
+            stopEngineAndRemoveTap()
+            drainBufferedCapture(finishingConversion: true)
+            isGraphPrepared = false
+            graphPreparedInputDeviceID = nil
+            removeConfigurationChangeObserverIfNeeded()
+            runState.markConfigurationChangeRestartFailed()
+            reportRecordingFailure(
+                Self.runtimeError(code: 12, message: "Microphone audio engine configuration changed"),
+                recordingID: recordingID
+            )
+            return
+        }
 
         fputs("[streaming-mic] engine configuration changed; restarting input capture\n", stderr)
         emitLatency("engine_config_change_restart_begin")
