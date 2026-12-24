@@ -262,8 +262,8 @@ struct MeetingMicRecoveryCoordinatorTests {
         harness.coordinator.isInputMuted = { true }
         harness.coordinator.onUserMuted = { mutedSignals += 1 }
 
-        harness.systemActive(seconds: 4)
-        harness.systemActive(seconds: 4)
+        harness.systemActiveWithMicSilence(seconds: 4)
+        harness.systemActiveWithMicSilence(seconds: 4)
 
         #expect(harness.events.isEmpty)
         #expect(harness.recoveryRequests.isEmpty)
@@ -277,12 +277,12 @@ struct MeetingMicRecoveryCoordinatorTests {
         var muted = true
         harness.coordinator.isInputMuted = { muted }
 
-        harness.systemActive(seconds: 4) // muted: suppressed
+        harness.systemActiveWithMicSilence(seconds: 4) // muted: suppressed
         #expect(harness.events.isEmpty)
 
         muted = false
-        harness.advance(seconds: 0.1)      // cached OS state needs no polling interval
-        harness.systemActive(seconds: 1)   // still degraded, no longer muted
+        harness.advance(seconds: 0.1)                  // cached OS state needs no polling interval
+        harness.systemActiveWithMicSilence(seconds: 1) // still degraded, no longer muted
 
         #expect(harness.events.map(\.kind) == [.degraded])
         #expect(harness.recoveryRequests.count == 1)
@@ -294,9 +294,9 @@ struct MeetingMicRecoveryCoordinatorTests {
         var reads = 0
         harness.coordinator.isInputMuted = { reads += 1; return false }
 
-        harness.systemActive(seconds: 3)   // episode opens at t=3
+        harness.systemActiveWithMicSilence(seconds: 3)   // episode opens at t=3
         let readsAtOpen = reads
-        harness.systemActive(seconds: 10)  // episode open: zero further reads
+        harness.systemActiveWithMicSilence(seconds: 10)  // episode open: zero further reads
 
         #expect(readsAtOpen == 1)
         #expect(reads == 1)
@@ -308,13 +308,67 @@ struct MeetingMicRecoveryCoordinatorTests {
         var muted = true
         harness.coordinator.isInputMuted = { muted }
 
-        harness.systemActive(seconds: 4)   // muted episode suppressed
+        harness.systemActiveWithMicSilence(seconds: 4)   // muted episode suppressed
         muted = false
-        harness.micSignal()                // healthy
-        harness.systemActive(seconds: 4)   // new degradation, unmuted
+        harness.micSignal()                              // healthy
+        harness.systemActiveWithMicSilence(seconds: 4)   // new degradation, unmuted
 
         #expect(harness.events.map(\.kind) == [.degraded])
         #expect(harness.recoveryRequests.count == 1)
+    }
+
+    @Test("unknown mute state does not block missing-callback or all-zero recovery")
+    func unknownMuteStateDoesNotBlockRecovery() {
+        var mutedSignals = 0
+
+        let missing = Harness()
+        missing.coordinator.isInputMuted = { nil }
+        missing.coordinator.onUserMuted = { mutedSignals += 1 }
+        missing.systemActive(seconds: 4)
+
+        #expect(missing.events.map(\.kind) == [.degraded])
+        #expect(missing.events.first?.state == MeetingMicHealthState.micCallbacksMissing.rawValue)
+        #expect(missing.recoveryTriggers == [
+            MeetingMicRecoveryTrigger(
+                reason: "system_audio_active_without_mic_callbacks",
+                requiresNonZeroSamples: false
+            )
+        ])
+
+        let allZero = Harness()
+        allZero.coordinator.isInputMuted = { nil }
+        allZero.coordinator.onUserMuted = { mutedSignals += 1 }
+        allZero.systemActiveWithMicSilence(seconds: 4)
+
+        #expect(allZero.events.map(\.kind) == [.degraded])
+        #expect(allZero.events.first?.state == MeetingMicHealthState.micAllZeroWhileSystemActive.rawValue)
+        #expect(allZero.recoveryTriggers == [
+            MeetingMicRecoveryTrigger(
+                reason: "system_audio_active_with_zero_mic",
+                requiresNonZeroSamples: true
+            )
+        ])
+        #expect(mutedSignals == 0)
+    }
+
+    @Test("missing callbacks are never gated on mute state even when input reports muted")
+    func missingCallbacksIgnoreMutedInput() {
+        let harness = Harness()
+        var muteReads = 0
+        var mutedSignals = 0
+        harness.coordinator.isInputMuted = {
+            muteReads += 1
+            return true
+        }
+        harness.coordinator.onUserMuted = { mutedSignals += 1 }
+
+        harness.systemActive(seconds: 4)
+
+        #expect(harness.events.map(\.kind) == [.degraded])
+        #expect(harness.events.first?.state == MeetingMicHealthState.micCallbacksMissing.rawValue)
+        #expect(harness.recoveryRequests == ["system_audio_active_without_mic_callbacks"])
+        #expect(muteReads == 0)
+        #expect(mutedSignals == 0)
     }
 
     @Test("unavailable recovery counts toward the cap so refusals cannot churn forever")

@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CloudKit
 import CoreAudio
+import FluidAudio
 import Foundation
 import Sparkle
 import TelemetryDeck
@@ -338,6 +339,9 @@ struct MeetingRecordingSaveRequest: Sendable {
     let startedAt: Date
     let supportDirectory: URL
     let fileFormat: MeetingRecordingFileFormat
+    var previousRecordingURL: URL? = nil
+    var allowsSeparateFallback = true
+    var preservesSource = false
 }
 
 enum MeetingRecordingSavePlan {
@@ -350,6 +354,7 @@ enum MeetingRecordingSavePlan {
 struct PreparedMeetingRecordingSave {
     let path: String?
     let error: MeetingLifecycleError?
+    var separateRecordingPath: String? = nil
 
     static let none = PreparedMeetingRecordingSave(path: nil, error: nil)
 }
@@ -2483,6 +2488,57 @@ public final class MuesliController: NSObject {
     private func isCurrentLiveMeetingTranscriptSession(ownerID: Int64, generation: UUID) -> Bool {
         appState.liveMeetingTranscriptOwnerID == ownerID
             && liveMeetingTranscriptGeneration == generation
+    }
+
+    func meetingTranscriptCheckpointHandler(session: MeetingSession, meetingID: Int64, generation: UUID) -> ([SpeechSegment], String) async throws -> Void {
+        { [weak self, weak session] segments, speaker in
+            try await MainActor.run { [weak self, weak session] in
+                guard let self else { return }
+                let isCurrentSession = self.isCurrentLiveMeetingTranscriptSession(ownerID: meetingID, generation: generation)
+                // A new capture may own the live view while this meeting's
+                // final chunks are still being transcribed after Stop.
+                guard isCurrentSession || self.meeting(id: meetingID)?.status == .processing else { return }
+                let liveTranscriptStart = session?.startTime ?? Date()
+                let liveTranscriptCalendar = Calendar(identifier: .gregorian)
+                let entries = segments.compactMap { segment -> LiveTranscriptCheckpointEntry? in
+                    let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { return nil }
+                    let timestampDate = liveTranscriptStart.addingTimeInterval(segment.start)
+                    let components = liveTranscriptCalendar.dateComponents([.hour, .minute, .second], from: timestampDate)
+                    let timestamp = String(
+                        format: "%02d:%02d:%02d",
+                        components.hour ?? 0,
+                        components.minute ?? 0,
+                        components.second ?? 0
+                    )
+                    return LiveTranscriptCheckpointEntry(
+                        timestampLabel: timestamp,
+                        speaker: speaker,
+                        startSeconds: segment.start,
+                        endSeconds: segment.end,
+                        text: text
+                    )
+                }
+                guard !entries.isEmpty else { return }
+                do {
+                    try self.dictationStore.appendLiveTranscriptCheckpoints(meetingID: meetingID, entries: entries)
+                } catch {
+                    fputs("[muesli-native] failed to checkpoint live transcript for meeting \(meetingID): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+                    throw error
+                }
+                guard isCurrentSession else { return }
+                self.noteMeetingTranscriptActivity()
+                // Live view is arrival-order closed captions. Recovery reads checkpoints sorted
+                // by segment timestamps, so the durable fallback stays temporally ordered.
+                let lines = entries.map { "[\($0.timestampLabel)] \($0.speaker): \($0.text)" }
+                self.appState.liveMeetingTranscript += lines.joined(separator: "\n") + "\n"
+                self.indicator.updateMeetingTranscript(
+                    transcript: self.appState.liveMeetingTranscript,
+                    partialYou: self.appState.liveMeetingPartialYou,
+                    partialOthers: self.appState.liveMeetingPartialOthers
+                )
+            }
+        }
     }
 
     private func refreshContributionMilestonePrompt(totalWords: Int, totalMeetings: Int) {
@@ -7987,10 +8043,7 @@ public final class MuesliController: NSObject {
         do {
             // Delete the retained file first so a failed file removal does not orphan
             // user-visible recording data after the meeting row disappears.
-            if let savedRecordingPath = meeting.savedRecordingPath,
-               try shouldDeleteSavedMeetingRecording(at: savedRecordingPath, excluding: id) {
-                try deleteSavedMeetingRecording(at: savedRecordingPath)
-            }
+            try deleteMeetingRecordingFiles(for: meeting)
             try dictationStore.deleteMeeting(id: id)
             if appState.hasMobileOriginHistory { refreshMobileHistoryEvidence() }
             cleanupOrphanedMeetingWaveformCacheFiles()
@@ -9080,52 +9133,8 @@ public final class MuesliController: NSObject {
                         return self.liveMeetingTitle(id: meetingID)
                     }
                 }
-                meetingSession.onChunkTranscribed = { [weak self, weak meetingSession] segments, speaker in
-                    Task { @MainActor [weak self, weak meetingSession] in
-                        guard let self else { return }
-                        guard self.isCurrentLiveMeetingTranscriptSession(
-                            ownerID: meetingID,
-                            generation: transcriptGeneration
-                        ) else { return }
-                        let liveTranscriptStart = meetingSession?.startTime ?? Date()
-                        let liveTranscriptCalendar = Calendar(identifier: .gregorian)
-                        let entries = segments.compactMap { segment -> LiveTranscriptCheckpointEntry? in
-                            let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !text.isEmpty else { return nil }
-                            let timestampDate = liveTranscriptStart.addingTimeInterval(segment.start)
-                            let components = liveTranscriptCalendar.dateComponents([.hour, .minute, .second], from: timestampDate)
-                            let timestamp = String(
-                                format: "%02d:%02d:%02d",
-                                components.hour ?? 0,
-                                components.minute ?? 0,
-                                components.second ?? 0
-                            )
-                            return LiveTranscriptCheckpointEntry(
-                                timestampLabel: timestamp,
-                                speaker: speaker,
-                                startSeconds: segment.start,
-                                endSeconds: segment.end,
-                                text: text
-                            )
-                        }
-                        guard !entries.isEmpty else { return }
-                        self.noteMeetingTranscriptActivity()
-                        do {
-                            try self.dictationStore.appendLiveTranscriptCheckpoints(meetingID: meetingID, entries: entries)
-                        } catch {
-                            fputs("[muesli-native] failed to checkpoint live transcript for meeting \(meetingID): \(ContentPrivacy.shared.logDescription(error))\n", stderr)
-                        }
-                        // Live view is arrival-order closed captions. Recovery reads checkpoints sorted
-                        // by segment timestamps, so the durable fallback stays temporally ordered.
-                        let lines = entries.map { "[\($0.timestampLabel)] \($0.speaker): \($0.text)" }
-                        self.appState.liveMeetingTranscript += lines.joined(separator: "\n") + "\n"
-                        self.indicator.updateMeetingTranscript(
-                            transcript: self.appState.liveMeetingTranscript,
-                            partialYou: self.appState.liveMeetingPartialYou,
-                            partialOthers: self.appState.liveMeetingPartialOthers
-                        )
-                    }
-                }
+                meetingSession.onChunkTranscribed = meetingTranscriptCheckpointHandler(
+                    session: meetingSession, meetingID: meetingID, generation: transcriptGeneration)
                 meetingSession.onPartialTranscript = { [weak self] speaker, tail in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -9629,7 +9638,20 @@ public final class MuesliController: NSObject {
     }
 
     func resolveLiveMeetingAfterStopFailure(id: Int64, retainedRecordingPath: String? = nil) {
-        if restoreResumedMeetingIfNeeded(id: id) { return }
+        if restoreResumedMeetingIfNeeded(id: id) {
+            if let retainedRecordingPath,
+               let reference = try? JSONDecoder().decode(MeetingRecordingRecoveryReference.self,
+                   from: Data(contentsOf: MeetingRecordingRecoveryReference.url(for: URL(fileURLWithPath: retainedRecordingPath)))),
+               reference.databasePath == dictationStore.resolvedDatabaseURL.standardizedFileURL.path,
+               reference.meetingID == id, reference.startTime == meeting(id: id)?.startTime,
+               reference.isSeparateContinuation == true,
+               let previous = reference.previousRecordingPath, Self.isPlayableMeetingRecording(at: previous) {
+                // Early save attached only the new take; its sidecar still tracks
+                // that continuation while the restored meeting shows earlier audio.
+                attachEarlyMeetingRecording(id: id, path: previous)
+            }
+            return
+        }
         if let retainedRecordingPath { attachEarlyMeetingRecording(id: id, path: retainedRecordingPath) }
         let manualNotes = manualNotesForLiveMeeting(id: id)
         let hasRetainedAudio = meeting(id: id)?.savedRecordingPath?.isEmpty == false || retainedRecordingPath?.isEmpty == false
@@ -9820,6 +9842,9 @@ public final class MuesliController: NSObject {
             var earlyRecordingSave: PreparedMeetingRecordingSave?
             var deferredRetentionDecision = false
             let recoveryMeeting = liveMeetingID.flatMap { self.meeting(id: $0) }
+            let previousRecordingPath = liveMeetingID.flatMap {
+                self.pendingResumePriorTranscript[$0] != nil ? recoveryMeeting?.savedRecordingPath : nil
+            }
             do {
                 sessionToStop.flushScreenRecordingAudio()
                 await self.visualMemory.stopRecording()
@@ -9827,7 +9852,12 @@ public final class MuesliController: NSObject {
                     self.pendingCalendarRecordingSwitch?.visualCaptureStopped = true
                     self.finishCalendarRecordingSwitch(owner: ObjectIdentifier(sessionToStop))
                 }
-                let stopped = try await sessionToStop.stop(template: selectedTemplate) { url, error in
+                let stopped = try await sessionToStop.stop(template: selectedTemplate, onFinalChunksCheckpointed: {
+                    guard let recoveryMeeting, let previousRecordingPath, let saved = earlyRecordingSave else { return }
+                    earlyRecordingSave = await self.combineRetainedMeetingRecording(meeting: recoveryMeeting,
+                        continuation: saved, previousRecordingPath: previousRecordingPath,
+                        pendingRetentionDecision: deferredRetentionDecision)
+                }) { url, error in
                     let title = liveMeetingID.flatMap { self.liveMeetingTitle(id: $0) } ?? "Meeting"
                     deferredRetentionDecision = forSystemSuspension && retentionPolicy == .prompt
                         && !hasScreenRecording && url != nil && error == nil
@@ -9858,11 +9888,14 @@ public final class MuesliController: NSObject {
                         do {
                             guard let recoveryMeeting else { throw CocoaError(.fileReadUnknown) }
                             try self.preserveMeetingRecordingReference(meeting: recoveryMeeting, path: path,
-                                pendingRetentionDecision: deferredRetentionDecision)
+                                pendingRetentionDecision: deferredRetentionDecision,
+                                previousRecordingPath: previousRecordingPath,
+                                isSeparateContinuation: previousRecordingPath != nil)
                         } catch {
                             // Keep the audio and continue ASR even if both storage
                             // mechanisms are unavailable; give the user its location.
-                            self.presentErrorAlert(title: "Recording Recovery", message: "Audio was saved at \(path), but its recovery reference could not be saved. Keep this location in case meeting finalization fails. \(error.localizedDescription)")
+                            let recoveryPath = prepared.separateRecordingPath ?? path
+                            self.presentErrorAlert(title: "Recording Recovery", message: "Audio was saved at \(recoveryPath), but its recovery reference could not be saved. Keep this location in case meeting finalization fails. \(error.localizedDescription)")
                         }
                         self.attachEarlyMeetingRecording(id: id, path: path)
                     }
@@ -9895,12 +9928,13 @@ public final class MuesliController: NSObject {
                 }
                 completedMeetingID = persistenceResult.meetingID
                 if deferredRetentionDecision, let path = preparedRecordingSave.path {
-                    self.scheduleDeferredMeetingRecordingDecision(id: persistenceResult.meetingID, path: path, title: result.title)
+                    self.scheduleDeferredMeetingRecordingDecision(id: persistenceResult.meetingID, path: path, title: result.title,
+                        previousRecordingPath: previousRecordingPath)
                 }
                 analytics?.finish(persistenceResult.recordingSaveError == nil ? .success : .partial,
                     fields: [.saved: .yes])
                 if let path = preparedRecordingSave.path, !deferredRetentionDecision {
-                    try? FileManager.default.removeItem(at: MeetingRecordingRecoveryReference.url(for: URL(fileURLWithPath: path)))
+                    try? self.finalizeMeetingRecordingRetention(id: persistenceResult.meetingID, path: path)
                 }
                 if let recordingSaveError = persistenceResult.recordingSaveError {
                     await MainActor.run {
@@ -10063,6 +10097,9 @@ public final class MuesliController: NSObject {
                 selectedTemplatePrompt: result.templateSnapshot.prompt,
                 visualContext: result.visualContext
             )
+        }
+        for url in result.uncheckpointedChunkURLs {
+            try? FileManager.default.removeItem(at: url)
         }
         scheduleICloudSyncAfterLocalChange()
         return CompletedMeetingPersistenceResult(meetingID: meetingID, recordingSaveError: recordingSaveError)
@@ -10265,7 +10302,9 @@ public final class MuesliController: NSObject {
                     meetingTitle: request.meetingTitle,
                     startedAt: request.startedAt,
                     supportDirectory: request.supportDirectory,
-                    fileFormat: request.fileFormat
+                    fileFormat: request.fileFormat,
+                    appendingTo: request.previousRecordingURL,
+                    preservingSource: request.preservesSource
                 )
                 return PreparedMeetingRecordingSave(path: outputURL.path, error: nil)
             } catch {
@@ -10285,13 +10324,93 @@ public final class MuesliController: NSObject {
             await prepareMeetingRecordingSave(.save($0))
         }
     ) async -> PreparedMeetingRecordingSave {
-        let prepared = await save(request)
-        guard prepared.path == nil, prepared.error != nil, request.fileFormat != .wav else { return prepared }
-        let fallback = await save(MeetingRecordingSaveRequest(
+        var request = request
+        if let previous = request.previousRecordingURL, !isPlayableMeetingRecording(at: previous.path) {
+            request.previousRecordingURL = nil
+        }
+        func saveValidated(_ request: MeetingRecordingSaveRequest) async -> PreparedMeetingRecordingSave {
+            let prepared = await save(request)
+            guard let previous = request.previousRecordingURL, let path = prepared.path,
+                  !isPlayableMeetingRecording(at: path) else { return prepared }
+            let outputURL = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            if outputURL != previous.resolvingSymlinksInPath(), outputURL != request.tempURL.resolvingSymlinksInPath() {
+                try? FileManager.default.removeItem(at: outputURL)
+            }
+            return PreparedMeetingRecordingSave(path: nil,
+                error: .failedToSaveRecording(underlying: CocoaError(.fileReadCorruptFile)))
+        }
+        var prepared = await saveValidated(request)
+        if prepared.path == nil, prepared.error != nil, request.fileFormat != .wav {
+            prepared = await saveValidated(MeetingRecordingSaveRequest(
+                tempURL: request.tempURL, meetingTitle: request.meetingTitle,
+                startedAt: request.startedAt, supportDirectory: request.supportDirectory, fileFormat: .wav,
+                previousRecordingURL: request.previousRecordingURL,
+                allowsSeparateFallback: request.allowsSeparateFallback,
+                preservesSource: request.preservesSource
+            ))
+        }
+        guard prepared.path == nil, prepared.error != nil, let previous = request.previousRecordingURL else { return prepared }
+        // If decoding/concatenation fails, keep the earlier playable reference
+        // and publish the continuation separately rather than discard either take.
+        let continuation = await save(MeetingRecordingSaveRequest(
             tempURL: request.tempURL, meetingTitle: request.meetingTitle,
             startedAt: request.startedAt, supportDirectory: request.supportDirectory, fileFormat: .wav
         ))
-        return fallback
+        let message = continuation.path.map { "The continuation was saved separately at \($0)." }
+            ?? "The continuation could not be saved."
+        fputs("[muesli-native] resumed recording could not be combined; preserving available recordings\n", stderr)
+        return PreparedMeetingRecordingSave(
+            path: request.allowsSeparateFallback ? previous.path : (continuation.path ?? previous.path),
+            error: .failedToSaveRecording(underlying: NSError(domain: "MeetingRecordingWriter", code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "Could not combine resumed audio. \(message)"])),
+            separateRecordingPath: continuation.path
+        )
+    }
+
+    private nonisolated static func isPlayableMeetingRecording(at path: String) -> Bool {
+        FileManager.default.fileExists(atPath: path)
+            && (try? AVAudioFile(forReading: URL(fileURLWithPath: path)).length).map({ $0 > 0 }) == true
+    }
+
+    /// Combine only after checkpoints, keeping the durable continuation until attachment succeeds.
+    func combineRetainedMeetingRecording(meeting: MeetingRecord, continuation: PreparedMeetingRecordingSave,
+        previousRecordingPath: String, pendingRetentionDecision: Bool) async -> PreparedMeetingRecordingSave {
+        guard let continuationPath = continuation.path else { return continuation }
+        let prepared = await Self.prepareRecoverableMeetingRecording(MeetingRecordingSaveRequest(
+            tempURL: URL(fileURLWithPath: continuationPath), meetingTitle: meeting.title, startedAt: Date(),
+            supportDirectory: configStore.supportDirectory(), fileFormat: config.resolvedMeetingRecordingFileFormat,
+            previousRecordingURL: URL(fileURLWithPath: previousRecordingPath),
+            allowsSeparateFallback: !pendingRetentionDecision, preservesSource: true
+        ), save: { request in
+            // The standalone clip was already saved and referenced before ASR.
+            guard request.previousRecordingURL != nil else { return continuation }
+            return await Self.prepareMeetingRecordingSave(.save(request))
+        })
+        guard let path = prepared.path else { return prepared }
+        do {
+            if path == continuationPath && prepared.separateRecordingPath == nil {
+                // A skipped combine keeps standalone recovery metadata intact.
+                // Retry a failed early sidecar write without claiming combined audio.
+                let referenceURL = MeetingRecordingRecoveryReference.url(for: URL(fileURLWithPath: path))
+                if !FileManager.default.fileExists(atPath: referenceURL.path) {
+                    try preserveMeetingRecordingReference(meeting: meeting, path: path,
+                        pendingRetentionDecision: pendingRetentionDecision, previousRecordingPath: previousRecordingPath,
+                        isSeparateContinuation: true)
+                }
+            } else {
+                // Publish recovery before the database can point at the replacement.
+                try preservePreparedMeetingRecordingReference(meeting: meeting, prepared: prepared,
+                    pendingRetentionDecision: pendingRetentionDecision, previousRecordingPath: previousRecordingPath,
+                    supersededRecordingPath: path != continuationPath && prepared.separateRecordingPath == nil ? continuationPath : nil)
+            }
+            attachEarlyMeetingRecording(id: meeting.id, path: path)
+        } catch {
+            presentErrorAlert(title: "Recording Recovery",
+                message: "Audio was saved at \(prepared.separateRecordingPath ?? path), but its recovery finalization could not finish. \(error.localizedDescription)")
+            return PreparedMeetingRecordingSave(path: continuation.path,
+                error: .failedToSaveRecording(underlying: error), separateRecordingPath: continuation.separateRecordingPath)
+        }
+        return prepared
     }
 
     /// Capture errors must remain visible even when there is no file to ask about.
@@ -10318,6 +10437,9 @@ public final class MuesliController: NSObject {
     func attachEarlyMeetingRecording(id: Int64, path: String) -> Bool {
         do {
             try dictationStore.updateMeetingSavedRecordingPath(id: id, path: path)
+            // Cleanup failure leaves the sidecar for launch recovery; the audio
+            // attachment itself has already succeeded and ASR must continue.
+            try? finalizeMeetingRecordingRetention(id: id, path: path, removeReference: false)
             syncAppState()
             return true
         } catch {
@@ -10326,55 +10448,152 @@ public final class MuesliController: NSObject {
         }
     }
 
-    func preserveMeetingRecordingReference(meeting: MeetingRecord, path: String, pendingRetentionDecision: Bool = false) throws {
+    func preservePreparedMeetingRecordingReference(meeting: MeetingRecord, prepared: PreparedMeetingRecordingSave,
+        pendingRetentionDecision: Bool, previousRecordingPath: String?, supersededRecordingPath: String? = nil) throws {
+        guard let path = prepared.separateRecordingPath ?? prepared.path else { return }
+        try preserveMeetingRecordingReference(meeting: meeting, path: path,
+            pendingRetentionDecision: pendingRetentionDecision, previousRecordingPath: previousRecordingPath,
+            isSeparateContinuation: prepared.separateRecordingPath != nil, supersededRecordingPath: supersededRecordingPath)
+    }
+
+    func preserveMeetingRecordingReference(meeting: MeetingRecord, path: String, pendingRetentionDecision: Bool = false, previousRecordingPath: String? = nil, isSeparateContinuation: Bool = false, supersededRecordingPath: String? = nil) throws {
+        if !isSeparateContinuation, previousRecordingPath != nil || supersededRecordingPath != nil {
+            try MeetingRecordingWriter.synchronizeRecording(at: URL(fileURLWithPath: path))
+        }
         try MeetingRecordingRecoveryReference(
             meetingID: meeting.id, startTime: meeting.startTime,
             databasePath: dictationStore.resolvedDatabaseURL.standardizedFileURL.path,
-            pendingRetentionDecision: pendingRetentionDecision
+            pendingRetentionDecision: pendingRetentionDecision,
+            previousRecordingPath: previousRecordingPath,
+            isSeparateContinuation: isSeparateContinuation,
+            supersededRecordingPath: supersededRecordingPath
         ).write(beside: URL(fileURLWithPath: path))
     }
 
-    private func scheduleDeferredMeetingRecordingDecision(id: Int64, path: String, title: String) {
+    private func finalizeMeetingRecordingRetention(id: Int64, path: String, removeReference: Bool = true) throws {
+        let referenceURL = MeetingRecordingRecoveryReference.url(for: URL(fileURLWithPath: path))
+        guard FileManager.default.fileExists(atPath: referenceURL.path) else { return }
+        let reference = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: Data(contentsOf: referenceURL))
+        guard let meeting = try dictationStore.meeting(id: id), meeting.savedRecordingPath == path,
+              reference.meetingID == id, reference.startTime == meeting.startTime,
+              reference.databasePath == dictationStore.resolvedDatabaseURL.standardizedFileURL.path,
+              reference.isSeparateContinuation != true else { return }
+        guard FileManager.default.fileExists(atPath: path) else { return }
+        guard (reference.previousRecordingPath == nil && reference.supersededRecordingPath == nil)
+            || Self.isPlayableMeetingRecording(at: path) else { return }
+        if reference.previousRecordingPath != nil || reference.supersededRecordingPath != nil {
+            try MeetingRecordingWriter.synchronizeRecording(at: URL(fileURLWithPath: path))
+        }
+        if let superseded = reference.supersededRecordingPath,
+           URL(fileURLWithPath: superseded).resolvingSymlinksInPath() != URL(fileURLWithPath: path).resolvingSymlinksInPath() {
+            let supersededReferenceURL = MeetingRecordingRecoveryReference.url(for: URL(fileURLWithPath: superseded))
+            let supersededReference = try? JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: Data(contentsOf: supersededReferenceURL))
+            let ownsReference = supersededReference.map {
+                $0.meetingID == id && $0.startTime == meeting.startTime && $0.databasePath == reference.databasePath
+            } == true
+            let retiringReferences = [referenceURL] + (ownsReference ? [supersededReferenceURL] : [])
+            if try shouldDeleteSavedMeetingRecording(at: superseded, excluding: id, excludingRecoveryReferences: retiringReferences) {
+                try deleteSavedMeetingRecording(at: superseded)
+            }
+            if ownsReference { try FileManager.default.removeItem(at: supersededReferenceURL) }
+        }
+        guard reference.pendingRetentionDecision != true else { return }
+        if let previous = reference.previousRecordingPath,
+           URL(fileURLWithPath: previous).resolvingSymlinksInPath() != URL(fileURLWithPath: path).resolvingSymlinksInPath(),
+           try shouldDeleteSavedMeetingRecording(at: previous, excluding: id, excludingRecoveryReferences: [referenceURL]) {
+            try deleteSavedMeetingRecording(at: previous)
+        }
+        if removeReference { try FileManager.default.removeItem(at: referenceURL) }
+    }
+
+    private func scheduleDeferredMeetingRecordingDecision(id: Int64, path: String, title: String, previousRecordingPath: String? = nil) {
         Task { @MainActor [weak self] in
             guard let self, self.meeting(id: id)?.savedRecordingPath == path else { return }
             let keep = await self.promptToSaveMeetingRecording(for: title)
-            guard let current = self.meeting(id: id), current.savedRecordingPath == path else { return }
-            let reference = MeetingRecordingRecoveryReference.url(for: URL(fileURLWithPath: path))
             do {
-                if !keep {
-                    // A resumed or re-transcribing meeting can still be using this
-                    // audio. Leave the decision recoverable rather than delete it.
-                    guard self.canDeleteMeeting(current) else { return }
-                    let deleteFile = try self.shouldDeleteSavedMeetingRecording(at: path, excluding: id)
-                    // If interrupted before deletion, the recovery reference restores
-                    // the file and its unanswered decision on the next launch.
-                    try self.dictationStore.updateMeetingSavedRecordingPath(id: id, path: nil)
-                    do {
-                        if deleteFile { try self.deleteSavedMeetingRecording(at: path) }
-                    } catch {
-                        try? self.dictationStore.updateMeetingSavedRecordingPath(id: id, path: path)
-                        throw error
-                    }
-                    self.syncAppState()
-                }
-                if FileManager.default.fileExists(atPath: reference.path) {
-                    try FileManager.default.removeItem(at: reference)
-                }
+                try self.applyMeetingRecordingRetentionDecision(id: id, path: path, keep: keep,
+                    previousRecordingPath: previousRecordingPath)
             } catch {
                 self.presentErrorAlert(title: "Couldn't Update Meeting Audio", message: error.localizedDescription)
             }
         }
     }
 
+    func applyMeetingRecordingRetentionDecision(id: Int64, path: String, keep: Bool, previousRecordingPath: String?) throws {
+        guard let current = try dictationStore.meeting(id: id), current.savedRecordingPath == path else { return }
+        let referenceURL = MeetingRecordingRecoveryReference.url(for: URL(fileURLWithPath: path))
+        var reference: MeetingRecordingRecoveryReference?
+        if FileManager.default.fileExists(atPath: referenceURL.path) {
+            reference = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: Data(contentsOf: referenceURL))
+        }
+        let ownsReference = reference.map {
+            $0.databasePath == dictationStore.resolvedDatabaseURL.standardizedFileURL.path
+                && $0.meetingID == id && $0.startTime == current.startTime
+        } == true
+        if !keep {
+            // A resumed or re-transcribing meeting can still be using this audio.
+            guard canDeleteMeeting(current) else { return }
+            let deleteFile = try shouldDeleteSavedMeetingRecording(at: path, excluding: id,
+                excludingRecoveryReferences: ownsReference ? [referenceURL] : [])
+            try dictationStore.updateMeetingSavedRecordingPath(id: id, path: previousRecordingPath)
+            do {
+                if deleteFile { try deleteSavedMeetingRecording(at: path) }
+            } catch {
+                try? dictationStore.updateMeetingSavedRecordingPath(id: id, path: path)
+                throw error
+            }
+            syncAppState()
+        } else if ownsReference, var reference {
+            if reference.isSeparateContinuation == true, let previous = reference.previousRecordingPath,
+               Self.isPlayableMeetingRecording(at: previous) {
+                // Keep has approved the continuation, not a replacement for the
+                // earlier clip. Restore the same attachment as immediate Keep.
+                try dictationStore.updateMeetingSavedRecordingPath(id: id, path: previous)
+                syncAppState()
+            }
+            reference.pendingRetentionDecision = false
+            try reference.write(beside: URL(fileURLWithPath: path))
+            try finalizeMeetingRecordingRetention(id: id, path: path)
+            // Separate clips and deferred cleanup still need their recovery link.
+            return
+        }
+        if ownsReference, FileManager.default.fileExists(atPath: referenceURL.path) {
+            try FileManager.default.removeItem(at: referenceURL)
+        }
+    }
+
     /// Replay only local retained-audio references. Failed reads/writes leave the
     /// reference intact for the next launch. Remove only obsolete references for
     /// this database, never recordings or references owned by another database.
-    func recoverRetainedMeetingRecordings() {
+    func recoverRetainedMeetingRecordings(reportSeparateRecording: ((String) -> Void)? = nil,
+        recordingLength: (URL) throws -> AVAudioFramePosition = { try AVAudioFile(forReading: $0).length },
+        synchronize: (URL) throws -> Void = { try MeetingRecordingWriter.synchronizeRecording(at: $0) }) {
         let directory = configStore.supportDirectory().appendingPathComponent("meeting-recordings", isDirectory: true)
         guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
-        for referenceURL in files where referenceURL.lastPathComponent.hasSuffix(MeetingRecordingRecoveryReference.suffix) {
+        // An export interrupted by a crash or force-quit leaves a partial file that no
+        // meeting or sidecar references. Another running copy using this support folder
+        // may still be writing one, so only remove partials untouched for ten minutes.
+        for file in files where file.lastPathComponent.hasSuffix(".partial.m4a") {
+            guard let modified = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date,
+                  Date().timeIntervalSince(modified) > 600 else { continue }
+            try? FileManager.default.removeItem(at: file)
+        }
+        // Replay a combined replacement before the standalone clip it supersedes,
+        // so an interrupted attachment cannot prompt for or restore the old clip.
+        var references = files.filter { $0.lastPathComponent.hasSuffix(MeetingRecordingRecoveryReference.suffix) }
+            .sorted {
+                func isReplacement(_ url: URL) -> Bool {
+                    (try? JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: Data(contentsOf: url)))?.supersededRecordingPath != nil
+                }
+                return isReplacement($0) && !isReplacement($1)
+            }
+        var referenceIndex = 0
+        while referenceIndex < references.count {
+            let referenceURL = references[referenceIndex]
+            referenceIndex += 1
+            guard FileManager.default.fileExists(atPath: referenceURL.path) else { continue }
             do {
-                let reference = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: Data(contentsOf: referenceURL))
+                var reference = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: Data(contentsOf: referenceURL))
                 guard reference.databasePath == dictationStore.resolvedDatabaseURL.standardizedFileURL.path else { continue }
                 guard let meeting = try dictationStore.meeting(id: reference.meetingID),
                       meeting.startTime == reference.startTime else {
@@ -10382,17 +10601,119 @@ public final class MuesliController: NSObject {
                     continue
                 }
                 let recordingPath = String(referenceURL.path.dropLast(MeetingRecordingRecoveryReference.suffix.count))
+                let supersededByReplacement = references.contains { replacementURL in
+                    guard replacementURL != referenceURL,
+                          let replacement = try? JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: Data(contentsOf: replacementURL)),
+                          replacement.databasePath == reference.databasePath,
+                          replacement.meetingID == reference.meetingID, replacement.startTime == reference.startTime,
+                          let superseded = replacement.supersededRecordingPath else { return false }
+                    let replacementPath = String(replacementURL.path.dropLast(MeetingRecordingRecoveryReference.suffix.count))
+                    return URL(fileURLWithPath: superseded).resolvingSymlinksInPath() == URL(fileURLWithPath: recordingPath).resolvingSymlinksInPath()
+                        // Existence, not playability: a combined file that is only unreadable for
+                        // now keeps its sources deferred. A corrupt one is removed with its sidecar
+                        // earlier in this pass (replacements sort first), which frees this clip.
+                        && FileManager.default.fileExists(atPath: replacementPath)
+                }
+                if supersededByReplacement { continue }
                 // Unlike fileExists, a throwing lookup distinguishes missing audio
                 // from permission/I/O failures that must remain recoverable.
                 do {
-                    _ = try FileManager.default.attributesOfItem(atPath: recordingPath)
+                    let attributes = try FileManager.default.attributesOfItem(atPath: recordingPath)
+                    guard attributes[.type] as? FileAttributeType == .typeRegular,
+                          FileManager.default.isReadableFile(atPath: recordingPath) else { continue }
                 } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
                     try FileManager.default.removeItem(at: referenceURL)
+                    continue
+                }
+                var replacementError: Error?
+                if reference.isSeparateContinuation != true,
+                   reference.previousRecordingPath != nil || reference.supersededRecordingPath != nil {
+                    do {
+                        guard try recordingLength(URL(fileURLWithPath: recordingPath)) > 0 else {
+                            throw CocoaError(.fileReadCorruptFile)
+                        }
+                    } catch { replacementError = error }
+                    if replacementError == nil {
+                        try synchronize(URL(fileURLWithPath: recordingPath))
+                    }
+                }
+                if let replacementError {
+                    // Permission and I/O failures are retryable, not proof that the only
+                    // full-meeting copy is corrupt: change nothing (no fallback, no separate
+                    // continuation report or prompt) and retry on the next launch.
+                    let failure = replacementError as NSError
+                    let corrupt = (failure.domain == NSCocoaErrorDomain && failure.code == CocoaError.fileReadCorruptFile.rawValue)
+                        || ([NSOSStatusErrorDomain, "com.apple.coreaudio.avfaudio"].contains(failure.domain) && [kAudioFileInvalidFileError,
+                            kAudioFileUnsupportedFileTypeError, kAudioFileUnsupportedDataFormatError].contains { Int($0) == failure.code })
+                        // Core Audio reports a zero-byte file only as an unspecified error; it can never become playable.
+                        || (try? FileManager.default.attributesOfItem(atPath: recordingPath)[.size] as? NSNumber)?.int64Value == 0
+                    guard corrupt else { continue }
+                    // An interrupted export must not consume either good source.
+                    // Restore the standalone link before retiring its bad replacement.
+                    let savedURL = savedRecordingURL(from: meeting.savedRecordingPath)?.resolvingSymlinksInPath()
+                    let replacedURLs = [recordingPath, reference.previousRecordingPath, reference.supersededRecordingPath]
+                        .compactMap { savedRecordingURL(from: $0)?.resolvingSymlinksInPath() }
+                    if savedURL == nil || replacedURLs.contains(where: { $0 == savedURL }) {
+                        guard let fallback = [reference.previousRecordingPath, reference.supersededRecordingPath]
+                            .compactMap({ $0 }).first(where: { Self.isPlayableMeetingRecording(at: $0) }) else { continue }
+                        try dictationStore.updateMeetingSavedRecordingPath(id: meeting.id, path: fallback)
+                    }
+                    guard let continuation = reference.supersededRecordingPath,
+                          Self.isPlayableMeetingRecording(at: continuation) else { continue }
+                    let continuationURL = URL(fileURLWithPath: continuation)
+                    let continuationReferenceURL = MeetingRecordingRecoveryReference.url(for: continuationURL)
+                    if FileManager.default.fileExists(atPath: continuationReferenceURL.path) {
+                        var existing = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self,
+                            from: Data(contentsOf: continuationReferenceURL))
+                        guard existing.databasePath == reference.databasePath,
+                              existing.meetingID == meeting.id, existing.startTime == meeting.startTime,
+                              existing.isSeparateContinuation == true else { continue }
+                        if let pending = reference.pendingRetentionDecision, existing.pendingRetentionDecision != pending {
+                            existing.pendingRetentionDecision = pending
+                            try existing.write(beside: continuationURL)
+                        }
+                    } else {
+                        try preserveMeetingRecordingReference(meeting: meeting, path: continuation,
+                            pendingRetentionDecision: reference.pendingRetentionDecision == true,
+                            previousRecordingPath: reference.previousRecordingPath, isSeparateContinuation: true)
+                    }
+                    if !references.contains(continuationReferenceURL) { references.append(continuationReferenceURL) }
+                    if try shouldDeleteSavedMeetingRecording(at: recordingPath, excluding: meeting.id,
+                        excludingRecoveryReferences: [referenceURL]) {
+                        try deleteSavedMeetingRecording(at: recordingPath)
+                    }
+                    try FileManager.default.removeItem(at: referenceURL)
+                    continue
+                }
+                if reference.isSeparateContinuation == true, reference.pendingRetentionDecision != true {
+                    // A failed combine has two valid clips. Keep their durable
+                    // link and report the continuation without replacing either.
+                    let savedURL = savedRecordingURL(from: meeting.savedRecordingPath)?.resolvingSymlinksInPath()
+                    let continuationURL = URL(fileURLWithPath: recordingPath).resolvingSymlinksInPath()
+                    if let previous = reference.previousRecordingPath, Self.isPlayableMeetingRecording(at: previous) {
+                        if savedURL == continuationURL {
+                            try dictationStore.updateMeetingSavedRecordingPath(id: meeting.id, path: previous)
+                        }
+                    } else if savedURL == nil || savedURL == continuationURL
+                        || savedURL == savedRecordingURL(from: reference.previousRecordingPath)?.resolvingSymlinksInPath() {
+                        try dictationStore.updateMeetingSavedRecordingPath(id: meeting.id, path: recordingPath)
+                    }
+                    guard reference.separateContinuationReported != true else { continue }
+                    reference.separateContinuationReported = true
+                    try reference.write(beside: URL(fileURLWithPath: recordingPath))
+                    if let reportSeparateRecording {
+                        reportSeparateRecording(recordingPath)
+                    } else {
+                        presentErrorAlert(title: "Recording Recovery",
+                            message: "A resumed meeting's continuation was saved separately at \(recordingPath). The earlier recording is also retained.")
+                    }
                     continue
                 }
                 // Only a reachable newer recording supersedes verified recovery
                 // audio. Unknown I/O failures keep the reference for another launch.
                 if let existingPath = meeting.savedRecordingPath, !existingPath.isEmpty,
+                   existingPath != reference.previousRecordingPath,
+                   existingPath != reference.supersededRecordingPath,
                    URL(fileURLWithPath: existingPath).resolvingSymlinksInPath() != URL(fileURLWithPath: recordingPath).resolvingSymlinksInPath() {
                     do {
                         let existingURL = URL(fileURLWithPath: existingPath).resolvingSymlinksInPath()
@@ -10402,10 +10723,12 @@ public final class MuesliController: NSObject {
                         // Replace the missing path below, removing the reference
                         // only after that database write succeeds.
                         try dictationStore.updateMeetingSavedRecordingPath(id: meeting.id, path: recordingPath)
+                        try finalizeMeetingRecordingRetention(id: meeting.id, path: recordingPath, removeReference: false)
                         if reference.pendingRetentionDecision == true {
-                            scheduleDeferredMeetingRecordingDecision(id: meeting.id, path: recordingPath, title: meeting.title)
+                            scheduleDeferredMeetingRecordingDecision(id: meeting.id, path: recordingPath, title: meeting.title,
+                                previousRecordingPath: reference.previousRecordingPath)
                         } else {
-                            try FileManager.default.removeItem(at: referenceURL)
+                            try finalizeMeetingRecordingRetention(id: meeting.id, path: recordingPath)
                         }
                         continue
                     }
@@ -10413,10 +10736,12 @@ public final class MuesliController: NSObject {
                     continue
                 }
                 try dictationStore.updateMeetingSavedRecordingPath(id: meeting.id, path: recordingPath)
+                try finalizeMeetingRecordingRetention(id: meeting.id, path: recordingPath, removeReference: false)
                 if reference.pendingRetentionDecision == true {
-                    scheduleDeferredMeetingRecordingDecision(id: meeting.id, path: recordingPath, title: meeting.title)
+                    scheduleDeferredMeetingRecordingDecision(id: meeting.id, path: recordingPath, title: meeting.title,
+                        previousRecordingPath: reference.previousRecordingPath)
                 } else {
-                    try FileManager.default.removeItem(at: referenceURL)
+                    try finalizeMeetingRecordingRetention(id: meeting.id, path: recordingPath)
                 }
             } catch {
                 fputs("[muesli-native] retained recording recovery deferred: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
@@ -10562,16 +10887,59 @@ public final class MuesliController: NSObject {
         }
     }
 
-    private func shouldDeleteSavedMeetingRecording(at path: String, excluding meetingID: Int64) throws -> Bool {
+    private func shouldDeleteSavedMeetingRecording(at path: String, excluding meetingID: Int64, excludingRecoveryReferences: [URL] = []) throws -> Bool {
         guard let url = savedRecordingURL(from: path) else { return false }
-        let targetPath = url.standardizedFileURL.path
+        let targetPath = url.resolvingSymlinksInPath().path
         let meetings = try dictationStore.recentMeetings(limit: nil)
-        return !meetings.contains { meeting in
+        guard !meetings.contains(where: { meeting in
             guard meeting.id != meetingID,
                   let otherURL = savedRecordingURL(from: meeting.savedRecordingPath) else {
                 return false
             }
-            return otherURL.standardizedFileURL.path == targetPath
+            return otherURL.resolvingSymlinksInPath().path == targetPath
+        }) else { return false }
+        // Unknown recovery metadata conservatively keeps audio, but must not
+        // prevent deletion of an unrelated meeting row.
+        guard let references = try? meetingRecordingRecoveryReferences() else { return false }
+        let retiringPaths = Set(excludingRecoveryReferences.map { $0.resolvingSymlinksInPath().path })
+        for referenceURL in references {
+            if retiringPaths.contains(referenceURL.resolvingSymlinksInPath().path) { continue }
+            guard let reference = try? JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: Data(contentsOf: referenceURL)) else { return false }
+            let recordingPath = String(referenceURL.path.dropLast(MeetingRecordingRecoveryReference.suffix.count))
+            if [recordingPath, reference.previousRecordingPath, reference.supersededRecordingPath].compactMap({ savedRecordingURL(from: $0) })
+                .contains(where: { $0.resolvingSymlinksInPath().path == targetPath }) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func meetingRecordingRecoveryReferences() throws -> [URL] {
+        let directory = configStore.supportDirectory().appendingPathComponent("meeting-recordings", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasSuffix(MeetingRecordingRecoveryReference.suffix) }
+    }
+
+    private func deleteMeetingRecordingFiles(for meeting: MeetingRecord) throws {
+        var ownedReferences: [URL] = []
+        var paths = Set([meeting.savedRecordingPath].compactMap { $0 })
+        for referenceURL in (try? meetingRecordingRecoveryReferences()) ?? [] {
+            guard let reference = try? JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: Data(contentsOf: referenceURL)),
+                  reference.databasePath == dictationStore.resolvedDatabaseURL.standardizedFileURL.path,
+                  reference.meetingID == meeting.id, reference.startTime == meeting.startTime else { continue }
+            ownedReferences.append(referenceURL)
+            paths.insert(String(referenceURL.path.dropLast(MeetingRecordingRecoveryReference.suffix.count)))
+            if let previous = reference.previousRecordingPath { paths.insert(previous) }
+            if let superseded = reference.supersededRecordingPath { paths.insert(superseded) }
+        }
+        for path in paths {
+            if try shouldDeleteSavedMeetingRecording(at: path, excluding: meeting.id, excludingRecoveryReferences: ownedReferences) {
+                try deleteSavedMeetingRecording(at: path)
+            }
+        }
+        for referenceURL in ownedReferences {
+            try FileManager.default.removeItem(at: referenceURL)
         }
     }
 

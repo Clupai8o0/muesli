@@ -1,3 +1,5 @@
+import AudioGraphTestSupport
+import AVFoundation
 import CoreAudio
 import Foundation
 import Testing
@@ -1545,6 +1547,558 @@ struct RouteAwareMeetingMicRecorderTests {
         recorder.waitForQuiescence()
     }
 
+    @Test("same-device engine configuration change hands off without restarting child in place")
+    func sameDeviceConfigurationChangeHandsOffWithoutChildRestart() async throws {
+        let route = DefaultInputRoute(defaultInputDeviceID: 90)
+        let initialEngine = MuesliFaultInjectingAudioEngine()
+        let directory = "muesli-meeting-mic-config-change-\(UUID().uuidString)"
+        defer {
+            try? FileManager.default.removeItem(
+                at: FileManager.default.temporaryDirectory.appendingPathComponent(directory)
+            )
+        }
+        let initial = RouteAwareMeetingMicRecorder.testing_makeSystemDefaultRecorder(
+            directoryName: directory,
+            configChangeSettleDelay: 0,
+            makeEngine: { initialEngine }
+        )
+        let replacement = FakeMeetingMicRecorder(kind: .systemDefaultStreaming)
+        var created = 0
+        let recorder = RouteAwareMeetingMicRecorder(
+            systemDefaultRecorder: initial,
+            systemDefaultRecorderFactory: {
+                created += 1
+                return replacement
+            },
+            routeSnapshotProvider: { route.snapshot() },
+            handoffTimeout: 1,
+            handoffTimeoutScheduler: disabledMeetingMicHandoffTimeoutScheduler
+        )
+        let delivered = OSAllocatedUnfairLock(initialState: [[Int16]]())
+        let outcomes = OSAllocatedUnfairLock(initialState: [MeetingMicHandoffOutcome]())
+        recorder.onRawPCMSamples = { audio in delivered.withLock { $0.append(audio.samples) } }
+        recorder.onHandoffOutcome = { outcome in outcomes.withLock { $0.append(outcome) } }
+
+        try recorder.start()
+        #expect(initialEngine.isRunning)
+        #expect(initialEngine.hasInstalledTap)
+
+        // AirPods switch A2DP -> HFP on the same AudioObjectID: defaultInputDeviceID stays 90.
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: initialEngine)
+
+        try await waitUntil { replacement.startCalls == 1 }
+        #expect(created == 1)
+        #expect(initialEngine.operations.filter { $0 == "start" }.count == 1)
+        #expect(!initialEngine.isRunning)
+        #expect(!initialEngine.hasInstalledTap)
+
+        replacement.emit([11, 12])
+        try await waitUntil { outcomes.withLock { $0 == [.promoted] } }
+        try await waitUntil { delivered.withLock { $0 == [[11, 12]] } }
+        recorder.waitForQuiescence()
+
+        #expect(!recorder.isTerminallyFailedForDebug())
+        #expect(recorder.activeInputDeviceID == 90)
+        recorder.cancel()
+        recorder.waitForQuiescence()
+    }
+
+    @Test("configuration change on pending recovery candidate fails boundedly without a rebuild loop")
+    func configurationChangeOnPendingCandidateDoesNotLoop() async throws {
+        let route = DefaultInputRoute(defaultInputDeviceID: 90)
+        let initialEngine = MuesliFaultInjectingAudioEngine()
+        let candidateEngine = MuesliFaultInjectingAudioEngine()
+        let directory = "muesli-meeting-mic-config-loop-\(UUID().uuidString)"
+        defer {
+            try? FileManager.default.removeItem(
+                at: FileManager.default.temporaryDirectory.appendingPathComponent(directory)
+            )
+        }
+        let initial = RouteAwareMeetingMicRecorder.testing_makeSystemDefaultRecorder(
+            directoryName: directory,
+            configChangeSettleDelay: 0,
+            makeEngine: { initialEngine }
+        )
+        let candidate = RouteAwareMeetingMicRecorder.testing_makeSystemDefaultRecorder(
+            directoryName: directory,
+            configChangeSettleDelay: 0,
+            makeEngine: { candidateEngine }
+        )
+        let factoryCalls = OSAllocatedUnfairLock(initialState: 0)
+        let recorder = RouteAwareMeetingMicRecorder(
+            systemDefaultRecorder: initial,
+            systemDefaultRecorderFactory: {
+                let call = factoryCalls.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                return call == 1 ? candidate : FakeMeetingMicRecorder(kind: .systemDefaultStreaming)
+            },
+            routeSnapshotProvider: { route.snapshot() },
+            handoffTimeout: 1,
+            handoffTimeoutScheduler: disabledMeetingMicHandoffTimeoutScheduler
+        )
+        let outcomes = OSAllocatedUnfairLock(initialState: [MeetingMicHandoffOutcome]())
+        recorder.onHandoffOutcome = { outcome in outcomes.withLock { $0.append(outcome) } }
+
+        try recorder.start()
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: initialEngine)
+        try await waitUntil { candidateEngine.isRunning }
+        recorder.waitForQuiescence()
+
+        // Candidate startup itself triggers a configuration change before producing audio.
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: candidateEngine)
+        try await waitUntil { outcomes.withLock { $0 == [.failed] } }
+        recorder.waitForQuiescence()
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(factoryCalls.withLock { $0 } == 1)
+        #expect(initialEngine.operations.filter { $0 == "start" }.count == 1)
+        #expect(candidateEngine.operations.filter { $0 == "start" }.count == 1)
+        #expect(recorder.isTerminallyFailedForDebug())
+        recorder.cancel()
+        recorder.waitForQuiescence()
+    }
+
+    @Test(
+        "repeated configuration-change failures on pending candidates stay bounded across unchanged-route notifications",
+        arguments: [false, true]
+    )
+    func repeatedConfigurationChangesOnPendingCandidatesWithUnchangedRouteNotificationsAreBounded(
+        defaultMovedBeforeLoop: Bool
+    ) async throws {
+        let route = DefaultInputRoute(defaultInputDeviceID: 90)
+        let initialEngine = MuesliFaultInjectingAudioEngine()
+        let healthReplacement = FakeMeetingMicRecorder(kind: .appScopedAudioQueue)
+        let candidateEngines = OSAllocatedUnfairLock(initialState: [MuesliFaultInjectingAudioEngine]())
+        let directory = "muesli-meeting-mic-pending-config-route-loop-\(UUID().uuidString)"
+        defer {
+            try? FileManager.default.removeItem(
+                at: FileManager.default.temporaryDirectory.appendingPathComponent(directory)
+            )
+        }
+        let initial = RouteAwareMeetingMicRecorder.testing_makeSystemDefaultRecorder(
+            directoryName: directory,
+            configChangeSettleDelay: 0,
+            makeEngine: { initialEngine }
+        )
+        let lifecycle = DispatchQueue(label: "test.pending-config-route-loop.lifecycle")
+        let worker = DispatchQueue(label: "test.pending-config-route-loop.worker")
+        let cleanup = DispatchQueue(label: "test.pending-config-route-loop.cleanup")
+        let recorder = RouteAwareMeetingMicRecorder(
+            systemDefaultRecorder: initial,
+            appScopedRecorder: healthReplacement,
+            systemDefaultRecorderFactory: {
+                let engine = MuesliFaultInjectingAudioEngine()
+                candidateEngines.withLock { $0.append(engine) }
+                return RouteAwareMeetingMicRecorder.testing_makeSystemDefaultRecorder(
+                    directoryName: directory,
+                    configChangeSettleDelay: 0,
+                    makeEngine: { engine }
+                )
+            },
+            routeSnapshotProvider: { route.snapshot() },
+            lifecycleQueue: lifecycle,
+            handoffWorkerQueue: worker,
+            cleanupQueue: cleanup,
+            handoffTimeout: 1,
+            handoffTimeoutScheduler: disabledMeetingMicHandoffTimeoutScheduler
+        )
+        let delivered = OSAllocatedUnfairLock(initialState: [[Int16]]())
+        let outcomes = OSAllocatedUnfairLock(initialState: [MeetingMicHandoffOutcome]())
+        recorder.onRawPCMSamples = { audio in delivered.withLock { $0.append(audio.samples) } }
+        recorder.onHandoffOutcome = { outcome in outcomes.withLock { $0.append(outcome) } }
+
+        try recorder.start()
+        #expect(initialEngine.isRunning)
+
+        if defaultMovedBeforeLoop {
+            // AirPods connect once (90 -> 91); all subsequent notifications stay on 91.
+            route.defaultInputDeviceID = 91
+        }
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: initialEngine)
+        try await waitUntil { candidateEngines.withLock { $0.first?.isRunning == true } }
+        recorder.waitForQuiescence()
+        lifecycle.sync {}
+
+        for attempt in 0..<6 {
+            let engines = candidateEngines.withLock { $0 }
+            guard engines.count > attempt else { break }
+            let candidateEngine = engines[attempt]
+            try await waitUntil { candidateEngine.isRunning }
+
+            // Unchanged-route notification while recovery is already pending must not restart it.
+            recorder.preferredInputDeviceID = nil
+            lifecycle.sync {}
+            #expect(candidateEngines.withLock { $0.count } == attempt + 1)
+
+            // Pending candidate fails by configuration change before producing any audio.
+            NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: candidateEngine)
+            try await waitUntil { outcomes.withLock { $0.count == attempt + 1 } }
+            recorder.waitForQuiescence()
+            lifecycle.sync {}; cleanup.sync {}; lifecycle.sync {}
+
+            // Unchanged-route notifications keep arriving during HAL churn.
+            recorder.preferredInputDeviceID = nil
+            recorder.preferredInputDeviceID = nil
+            lifecycle.sync {}; worker.sync {}; lifecycle.sync {}
+            recorder.waitForQuiescence()
+        }
+
+        for _ in 0..<5 {
+            recorder.preferredInputDeviceID = nil
+        }
+        lifecycle.sync {}; worker.sync {}; lifecycle.sync {}
+        recorder.waitForQuiescence()
+
+        let engines = candidateEngines.withLock { $0 }
+        let startedCandidates = engines.reduce(into: 0) { total, engine in
+            total += engine.operations.filter { $0 == "start" }.count
+        }
+        #expect(engines.count == 3)
+        #expect(startedCandidates == 3)
+        #expect(outcomes.withLock { $0 } == [.failed, .failed, .failed])
+        #expect(recorder.isTerminallyFailedForDebug())
+
+        #expect(recorder.requestHealthRecovery(.init(
+            reason: "system_audio_active_without_mic_callbacks",
+            requiresNonZeroSamples: false
+        )) == .initiated)
+        worker.sync {}; lifecycle.sync {}
+        #expect(healthReplacement.startCalls == 1)
+        healthReplacement.emit([51, 52])
+        try await waitUntil { outcomes.withLock { $0.count == 4 } }
+        lifecycle.sync {}
+        recorder.waitForQuiescence()
+        #expect(!recorder.isTerminallyFailedForDebug())
+        #expect(recorder.activeRecorderKindForDebug() == .appScoped)
+        #expect(delivered.withLock { $0.last } == [51, 52])
+
+        recorder.cancel()
+        recorder.waitForQuiescence()
+    }
+
+    @Test(
+        "repeated configuration changes across promoted replacements are bounded and hand over to health recovery",
+        arguments: [false, true]
+    )
+    func repeatedConfigurationChangesAcrossPromotionsAreBounded(notificationBeforeFirstBuffer: Bool) async throws {
+        let route = DefaultInputRoute(defaultInputDeviceID: 90)
+        let settleScheduler = ManualMeetingMicHandoffTimeoutScheduler()
+        let directory = "muesli-meeting-mic-promoted-config-loop-\(UUID().uuidString)"
+        defer {
+            try? FileManager.default.removeItem(
+                at: FileManager.default.temporaryDirectory.appendingPathComponent(directory)
+            )
+        }
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let makePCMBuffer: (Float) throws -> AVAudioPCMBuffer = { sample in
+            let pcm = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 64))
+            pcm.frameLength = 64
+            pcm.floatChannelData?[0].update(repeating: sample, count: 64)
+            return pcm
+        }
+
+        struct ChildHarness {
+            let engine: MuesliFaultInjectingAudioEngine
+            let streaming: StreamingMicRecorder
+        }
+
+        let makeChildRecorder: () -> (MeetingMicRecording, ChildHarness) = {
+            let engine = MuesliFaultInjectingAudioEngine()
+            var capturedStreaming: StreamingMicRecorder!
+            let adapter = RouteAwareMeetingMicRecorder.testing_makeSystemDefaultRecorder(
+                directoryName: directory,
+                configChangeSettleDelay: notificationBeforeFirstBuffer ? 1.5 : 0,
+                makeEngine: { engine },
+                configureRecorder: { streaming in
+                    if notificationBeforeFirstBuffer {
+                        streaming.testing_configChangeSettleScheduler = settleScheduler.schedule
+                    }
+                    capturedStreaming = streaming
+                }
+            )
+            return (adapter, ChildHarness(engine: engine, streaming: capturedStreaming))
+        }
+
+        let (initialRecorder, initialHarness) = makeChildRecorder()
+        let healthReplacement = FakeMeetingMicRecorder(kind: .appScopedAudioQueue)
+        let replacements = OSAllocatedUnfairLock(initialState: [ChildHarness]())
+        let lifecycle = DispatchQueue(label: "test.promoted-config-loop.lifecycle")
+        let worker = DispatchQueue(label: "test.promoted-config-loop.worker")
+        let cleanup = DispatchQueue(label: "test.promoted-config-loop.cleanup")
+        let recorder = RouteAwareMeetingMicRecorder(
+            systemDefaultRecorder: initialRecorder,
+            appScopedRecorder: healthReplacement,
+            systemDefaultRecorderFactory: {
+                let (candidate, harness) = makeChildRecorder()
+                replacements.withLock { $0.append(harness) }
+                return candidate
+            },
+            routeSnapshotProvider: { route.snapshot() },
+            lifecycleQueue: lifecycle,
+            handoffWorkerQueue: worker,
+            cleanupQueue: cleanup,
+            handoffTimeout: 1,
+            handoffTimeoutScheduler: disabledMeetingMicHandoffTimeoutScheduler
+        )
+        let delivered = OSAllocatedUnfairLock(initialState: [[Int16]]())
+        let outcomes = OSAllocatedUnfairLock(initialState: [MeetingMicHandoffOutcome]())
+        let failures = OSAllocatedUnfairLock(initialState: [NSError]())
+        recorder.onRawPCMSamples = { audio in delivered.withLock { $0.append(audio.samples) } }
+        recorder.onHandoffOutcome = { outcome in outcomes.withLock { $0.append(outcome) } }
+        recorder.onRecordingFailed = { error in failures.withLock { $0.append(error as NSError) } }
+
+        try recorder.start()
+        #expect(initialHarness.engine.isRunning)
+
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: initialHarness.engine)
+        if notificationBeforeFirstBuffer {
+            try await waitUntil { settleScheduler.pendingCount == 1 }
+            #expect(settleScheduler.fireNext())
+        }
+
+        var expectedFailures = 1
+        var expectedPromotions = 0
+        for step in 0..<6 {
+            try await waitUntil { failures.withLock { $0.count == expectedFailures } }
+            try await Task.sleep(for: .milliseconds(5))
+            recorder.waitForQuiescence()
+            lifecycle.sync {}
+            worker.sync {}
+            lifecycle.sync {}
+
+            let currentReplacements = replacements.withLock { $0 }
+            guard currentReplacements.count > step else {
+                break
+            }
+            let current = currentReplacements[step]
+            #expect(current.engine.isRunning)
+
+            if notificationBeforeFirstBuffer {
+                // Notification arrives while the replacement is still pending; its
+                // first PCM buffer promotes it before the settle debounce expires.
+                NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: current.engine)
+                try await waitUntil { settleScheduler.pendingCount == 1 }
+            }
+
+            let pcm = try makePCMBuffer(0.25)
+            let time = AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: Double(step + 1)))
+            current.streaming.testing_deliverInstalledTapBuffer(pcm, at: time)
+            expectedPromotions += 1
+            try await waitUntil { outcomes.withLock { $0.count == expectedPromotions } }
+            lifecycle.sync {}
+            recorder.waitForQuiescence()
+            lifecycle.sync {}
+            #expect(!recorder.isTerminallyFailedForDebug())
+
+            if notificationBeforeFirstBuffer {
+                #expect(settleScheduler.fireNext())
+            } else {
+                // Notification arrives after the replacement's first PCM buffer promoted it.
+                NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: current.engine)
+            }
+            expectedFailures += 1
+        }
+
+        recorder.waitForQuiescence()
+        try await Task.sleep(for: .milliseconds(30))
+        lifecycle.sync {}
+        worker.sync {}
+
+        let createdCount = replacements.withLock { $0.count }
+        #expect(createdCount == 3)
+        #expect(outcomes.withLock { $0 } == [.promoted, .promoted, .promoted])
+        let recordedFailures = failures.withLock { $0 }
+        #expect(recordedFailures.count == 4)
+        #expect(recordedFailures.allSatisfy {
+            $0.domain == "StreamingMicRecorder" && $0.code == 12
+        })
+        #expect(recorder.isTerminallyFailedForDebug())
+
+        // Unchanged default-input re-notifications during HAL churn must not bypass the exhausted budget.
+        recorder.preferredInputDeviceID = nil
+        lifecycle.sync {}
+        worker.sync {}
+        #expect(replacements.withLock { $0.count } == 3)
+
+        // Existing health/watchdog recovery can now take over on the alternate backend.
+        #expect(recorder.requestHealthRecovery(.init(
+            reason: "system_audio_active_without_mic_callbacks",
+            requiresNonZeroSamples: false
+        )) == .initiated)
+        worker.sync {}
+        lifecycle.sync {}
+        #expect(healthReplacement.startCalls == 1)
+        healthReplacement.emit([42, 43])
+        try await waitUntil { outcomes.withLock { $0.count == 4 } }
+        lifecycle.sync {}
+        recorder.waitForQuiescence()
+        #expect(!recorder.isTerminallyFailedForDebug())
+        #expect(recorder.activeRecorderKindForDebug() == .appScoped)
+        #expect(delivered.withLock { $0.last } == [42, 43])
+
+        recorder.cancel()
+        recorder.waitForQuiescence()
+    }
+
+    @Test("configuration-change recovery budget replenishes once the recovery window elapses")
+    func configurationChangeRecoveryBudgetReplenishesAfterWindow() throws {
+        let clock = MutableTestClock()
+        let initial = FakeMeetingMicRecorder(kind: .systemDefaultStreaming)
+        let systemReplacements = OSAllocatedUnfairLock(initialState: [FakeMeetingMicRecorder]())
+        let appScopedRecovery = FakeMeetingMicRecorder(kind: .appScopedAudioQueue)
+        let lifecycle = DispatchQueue(label: "test.config-window.lifecycle")
+        let worker = DispatchQueue(label: "test.config-window.worker")
+        let cleanup = DispatchQueue(label: "test.config-window.cleanup")
+        let recorder = RouteAwareMeetingMicRecorder(
+            systemDefaultRecorder: initial,
+            appScopedRecorder: appScopedRecovery,
+            systemDefaultRecorderFactory: {
+                let created = FakeMeetingMicRecorder(kind: .systemDefaultStreaming)
+                systemReplacements.withLock { $0.append(created) }
+                return created
+            },
+            lifecycleQueue: lifecycle,
+            handoffWorkerQueue: worker,
+            cleanupQueue: cleanup,
+            handoffTimeout: 1,
+            handoffTimeoutScheduler: disabledMeetingMicHandoffTimeoutScheduler,
+            maxConfigurationChangeHandoffs: 2,
+            configurationChangeRecoveryWindow: 30,
+            now: { clock.now }
+        )
+        let configChangeError = NSError(
+            domain: StreamingMicRecorder.errorDomain,
+            code: StreamingMicRecorder.configurationChangeErrorCode
+        )
+
+        try recorder.start()
+
+        // Handoff 1 at t = 0s.
+        initial.onRecordingFailed?(configChangeError)
+        lifecycle.sync {}; worker.sync {}; lifecycle.sync {}
+        let first = try #require(systemReplacements.withLock { $0.first })
+        first.emit([1])
+        lifecycle.sync {}; cleanup.sync {}
+        #expect(!recorder.isTerminallyFailedForDebug())
+
+        // Handoff 2 at t = 10s.
+        clock.advance(by: 10)
+        first.onRecordingFailed?(configChangeError)
+        lifecycle.sync {}; worker.sync {}; lifecycle.sync {}
+        #expect(systemReplacements.withLock { $0.count } == 2)
+        let second = try #require(systemReplacements.withLock { $0.last })
+        second.emit([2])
+        lifecycle.sync {}; cleanup.sync {}
+        #expect(!recorder.isTerminallyFailedForDebug())
+
+        // Failure 3 at t = 20s exhausts the 2-handoff / 30s budget.
+        clock.advance(by: 10)
+        second.onRecordingFailed?(configChangeError)
+        lifecycle.sync {}; worker.sync {}; lifecycle.sync {}
+        #expect(systemReplacements.withLock { $0.count } == 2)
+        #expect(recorder.isTerminallyFailedForDebug())
+
+        // Health recovery restores capture on the alternate backend.
+        #expect(recorder.requestHealthRecovery(.init(reason: "watchdog", requiresNonZeroSamples: false)) == .initiated)
+        worker.sync {}; lifecycle.sync {}
+        appScopedRecovery.emit([3])
+        lifecycle.sync {}; cleanup.sync {}
+        #expect(!recorder.isTerminallyFailedForDebug())
+
+        // At t = 35s, t = 0s aged out (>= 30s) while t = 10s remains active (25s < 30s):
+        // exactly one config-change handoff slot is available again.
+        clock.advance(by: 15)
+        appScopedRecovery.onRecordingFailed?(configChangeError)
+        lifecycle.sync {}; worker.sync {}; lifecycle.sync {}
+        #expect(systemReplacements.withLock { $0.count } == 3)
+        let third = try #require(systemReplacements.withLock { $0.last })
+        third.emit([4])
+        lifecycle.sync {}; cleanup.sync {}
+        #expect(!recorder.isTerminallyFailedForDebug())
+
+        // At t = 36s, both t = 10s and t = 35s are still within the 30s window, so the cap holds.
+        clock.advance(by: 1)
+        third.onRecordingFailed?(configChangeError)
+        lifecycle.sync {}; worker.sync {}; lifecycle.sync {}
+        #expect(systemReplacements.withLock { $0.count } == 3)
+        #expect(recorder.isTerminallyFailedForDebug())
+
+        recorder.cancel()
+        recorder.waitForQuiescence()
+    }
+
+    @Test("resume after budget exhaustion starts a graph, for the same or a newly chosen microphone",
+          arguments: [false, true])
+    func resumeAfterExhaustionRecovers(choosesMicrophoneWhilePaused: Bool) throws {
+        let initial = FakeMeetingMicRecorder(kind: .systemDefaultStreaming)
+        let systemReplacements = OSAllocatedUnfairLock(initialState: [FakeMeetingMicRecorder]())
+        let chosen = FakeMeetingMicRecorder(kind: .appScopedAudioQueue)
+        let lifecycle = DispatchQueue(label: "test.paused-choice.lifecycle")
+        let worker = DispatchQueue(label: "test.paused-choice.worker")
+        let cleanup = DispatchQueue(label: "test.paused-choice.cleanup")
+        let recorder = RouteAwareMeetingMicRecorder(
+            systemDefaultRecorder: initial,
+            appScopedRecorder: chosen,
+            systemDefaultRecorderFactory: {
+                let created = FakeMeetingMicRecorder(kind: .systemDefaultStreaming)
+                systemReplacements.withLock { $0.append(created) }
+                return created
+            },
+            lifecycleQueue: lifecycle,
+            handoffWorkerQueue: worker,
+            cleanupQueue: cleanup,
+            handoffTimeout: 1,
+            handoffTimeoutScheduler: disabledMeetingMicHandoffTimeoutScheduler,
+            maxConfigurationChangeHandoffs: 1,
+            configurationChangeRecoveryWindow: 30,
+            now: { Date(timeIntervalSince1970: 0) }
+        )
+        let configChangeError = NSError(
+            domain: StreamingMicRecorder.errorDomain,
+            code: StreamingMicRecorder.configurationChangeErrorCode
+        )
+        try recorder.start()
+
+        // One handoff is admitted, the next failure exhausts the budget.
+        initial.onRecordingFailed?(configChangeError)
+        lifecycle.sync {}; worker.sync {}; lifecycle.sync {}
+        let first = try #require(systemReplacements.withLock { $0.first })
+        first.emit([1])
+        lifecycle.sync {}; cleanup.sync {}
+        first.onRecordingFailed?(configChangeError)
+        lifecycle.sync {}; worker.sync {}; lifecycle.sync {}
+        #expect(recorder.isTerminallyFailedForDebug())
+        #expect(chosen.startCalls == 0)
+
+        // An explicit resume must start a graph, whether or not the microphone changed while paused.
+        recorder.pause()
+        if choosesMicrophoneWhilePaused {
+            recorder.preferredInputDeviceID = 77
+        }
+        lifecycle.sync {}; worker.sync {}
+        #expect(chosen.startCalls == 0)
+        #expect(systemReplacements.withLock { $0.count } == 1)
+        recorder.resume()
+        lifecycle.sync {}; worker.sync {}; lifecycle.sync {}
+        let replacement: FakeMeetingMicRecorder
+        if choosesMicrophoneWhilePaused {
+            #expect(chosen.startCalls == 1)
+            replacement = chosen
+        } else {
+            #expect(systemReplacements.withLock { $0.count } == 2)
+            replacement = try #require(systemReplacements.withLock { $0.last })
+        }
+        replacement.emit([9])
+        lifecycle.sync {}; cleanup.sync {}
+        #expect(!recorder.isTerminallyFailedForDebug())
+        #expect(recorder.activeRecorderKindForDebug() == (choosesMicrophoneWhilePaused ? .appScoped : .systemDefault))
+
+        recorder.cancel()
+        recorder.waitForQuiescence()
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(5),
         condition: @escaping () -> Bool
@@ -1596,9 +2150,13 @@ private final class DefaultInputRoute: @unchecked Sendable {
     }
 }
 
-private final class ManualMeetingMicHandoffTimeoutScheduler {
+private final class ManualMeetingMicHandoffTimeoutScheduler: @unchecked Sendable {
     private let lock = NSLock()
     private var scheduledWorkItems: [DispatchWorkItem] = []
+
+    var pendingCount: Int {
+        lock.withLock { scheduledWorkItems.count }
+    }
 
     func schedule(_ delay: TimeInterval, _ workItem: DispatchWorkItem) {
         lock.withLock {
@@ -1715,4 +2273,21 @@ private final class LockedLiveObservations: @unchecked Sendable {
     }
     func record(_ live: Bool) { lock.withLock { storage.append(live) } }
     func reset() { lock.withLock { storage.removeAll() } }
+}
+
+private final class MutableTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ start: Date = Date(timeIntervalSinceReferenceDate: 1_000)) {
+        current = start
+    }
+
+    var now: Date {
+        lock.withLock { current }
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.withLock { current = current.addingTimeInterval(seconds) }
+    }
 }

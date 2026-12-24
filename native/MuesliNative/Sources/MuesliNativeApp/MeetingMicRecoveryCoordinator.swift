@@ -137,8 +137,9 @@ final class MeetingMicRecoveryCoordinator {
     var onEpisodeEvent: ((MeetingMicHealthEpisodeEvent) -> Void)?
     /// Coarse, privacy-safe context for telemetry; evaluated at event time.
     var contextProvider: () -> MeetingMicEpisodeContext = { MeetingMicEpisodeContext() }
-    /// Cached OS-event observation. Unknown mute state defers classification;
-    /// this callback must never query HAL on the audio-processing queue.
+    /// Cached OS-event observation. Only all-zero input can reflect hardware
+    /// mute; unknown mute state is treated as unmuted so route churn never
+    /// blocks recovery. This callback must never query HAL on the audio queue.
     var isInputMuted: () -> Bool? = { false }
     /// Fired at most once per meeting when confirmed degradation is classified
     /// as user-muted input. Runs after the coordinator lock is released.
@@ -186,9 +187,8 @@ final class MeetingMicRecoveryCoordinator {
 
         let degradedNow = Self.isDegraded(snapshot.state)
         var inputMuted = false
-        if degradedNow, lock.withLock({ episode == nil }) {
-            guard let observed = isInputMuted() else { return }
-            inputMuted = observed
+        if snapshot.state == .micAllZeroWhileSystemActive, lock.withLock({ episode == nil }) {
+            inputMuted = isInputMuted() ?? false
         }
         var emitUserMuted = false
 

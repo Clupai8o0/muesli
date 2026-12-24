@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreAudio
 import Foundation
 import os
@@ -211,6 +212,7 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
         /// The system default input this graph was built for; nil for a chosen microphone.
         /// Read before the graph binds, so a default change after that point is never missed.
         let followedDefaultInputDeviceID: AudioObjectID?
+        let countsTowardConfigurationChangeBudget: Bool
     }
     private enum CandidateSignalRequirement {
         case callback
@@ -234,13 +236,59 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
             let currentDefaultInputDeviceID = newValue == nil
                 ? routeSnapshotProvider()?.defaultInputDeviceID
                 : nil
+            let timestamp = now()
+            let maxHandoffs = maxConfigurationChangeHandoffs
+            let recoveryWindow = configurationChangeRecoveryWindow
             let shouldHandoff = lock.withLock { state -> Bool in
                 let changed = state.preferredInputDeviceIDStorage != newValue
                 let isLive = state.lifecycleState == .running || state.lifecycleState == .failed
                 let defaultInputMoved = isLive && state.followedDefaultInputMoved(to: currentDefaultInputDeviceID)
-                guard changed || defaultInputMoved || state.lifecycleState == .failed else { return false }
-                if changed { state.preferredInputDeviceIDStorage = newValue }
-                guard isLive else { return false }
+                if changed {
+                    state.preferredInputDeviceIDStorage = newValue
+                    state.configurationChangeFailedDefaultInputDeviceID = nil
+                    if !state.hasAuthorizedFailureRecovery {
+                        state.nextHandoffChargedConfigurationChangeBudget = false
+                    }
+                    if state.lifecycleState == .paused, state.pausedWhileFailed {
+                        // A microphone chosen while paused is an explicit request, never charged.
+                        state.nextHandoffChargedConfigurationChangeBudget = false
+                    }
+                    guard isLive else { return false }
+                } else if defaultInputMoved {
+                    let retriesConfigFailedDefault = currentDefaultInputDeviceID != nil
+                        && currentDefaultInputDeviceID == state.configurationChangeFailedDefaultInputDeviceID
+                    if retriesConfigFailedDefault {
+                        guard state.pending == nil,
+                              !state.hasAuthorizedFailureRecovery,
+                              !state.deferredRouteHandoff,
+                              state.admitConfigurationChangeRecovery(
+                                  at: timestamp,
+                                  maxHandoffs: maxHandoffs,
+                                  window: recoveryWindow
+                              ) else { return false }
+                        if state.lifecycleState == .failed {
+                            state.hasAuthorizedFailureRecovery = true
+                        }
+                        state.nextHandoffChargedConfigurationChangeBudget = true
+                    } else {
+                        state.configurationChangeFailedDefaultInputDeviceID = nil
+                        if !state.hasAuthorizedFailureRecovery {
+                            state.nextHandoffChargedConfigurationChangeBudget = false
+                        }
+                    }
+                } else {
+                    guard state.lifecycleState == .failed,
+                          state.pending == nil,
+                          !state.hasAuthorizedFailureRecovery,
+                          !state.deferredRouteHandoff,
+                          state.admitConfigurationChangeRecovery(
+                              at: timestamp,
+                              maxHandoffs: maxHandoffs,
+                              window: recoveryWindow
+                          ) else { return false }
+                    state.hasAuthorizedFailureRecovery = true
+                    state.nextHandoffChargedConfigurationChangeBudget = true
+                }
                 if let currentDefaultInputDeviceID { state.requestedDefaultInputDeviceID = currentDefaultInputDeviceID }
                 state.generation &+= 1
                 return true
@@ -277,6 +325,9 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
     private let delivery = MeetingMicrophoneDelivery()
     private let handoffTimeout: TimeInterval
     private let scheduleHandoffTimeout: HandoffTimeoutScheduler
+    private let maxConfigurationChangeHandoffs: Int
+    private let configurationChangeRecoveryWindow: TimeInterval
+    private let now: () -> Date
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
     private struct State {
@@ -296,7 +347,12 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
         var deferredRouteHandoff = false
         var pendingSignalRequirement: CandidateSignalRequirement = .callback
         var generation: UInt64 = 0
+        var pausedWhileFailed = false
         var shouldRecoverOnResume = false
+        var hasAuthorizedFailureRecovery = false
+        var nextHandoffChargedConfigurationChangeBudget = false
+        var configurationChangeFailedDefaultInputDeviceID: AudioObjectID?
+        var configurationChangeRecoveryTimestamps: [Date] = []
         var onRawPCMSamplesStorage: ((MicrophoneCaptureAudio) -> Void)?
         var onRecordingFailedStorage: ((Error) -> Void)?
         var onHandoffOutcomeStorage: ((MeetingMicHandoffOutcome) -> Void)?
@@ -315,8 +371,43 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
         func followedDefaultInputMoved(to current: AudioObjectID?) -> Bool {
             guard let current else { return false }
             let served = requestedDefaultInputDeviceID
+                ?? (pending?.deviceID == nil ? pending?.followedDefaultInputDeviceID : nil)
                 ?? (active?.deviceID == nil ? active?.followedDefaultInputDeviceID : nil)
             return served != current
+        }
+
+        mutating func admitConfigurationChangeRecovery(
+            at timestamp: Date,
+            maxHandoffs: Int,
+            window: TimeInterval
+        ) -> Bool {
+            guard maxHandoffs > 0, window > 0 else { return false }
+            pruneConfigurationChangeRecoveryTimestamps(at: timestamp, window: window)
+            guard configurationChangeRecoveryTimestamps.count < maxHandoffs else {
+                return false
+            }
+            configurationChangeRecoveryTimestamps.append(timestamp)
+            return true
+        }
+
+        mutating func recordConfigurationChangeRecoveryAttempt(
+            at timestamp: Date,
+            maxHandoffs: Int,
+            window: TimeInterval
+        ) {
+            guard maxHandoffs > 0, window > 0 else { return }
+            pruneConfigurationChangeRecoveryTimestamps(at: timestamp, window: window)
+            configurationChangeRecoveryTimestamps.append(timestamp)
+        }
+
+        private mutating func pruneConfigurationChangeRecoveryTimestamps(
+            at timestamp: Date,
+            window: TimeInterval
+        ) {
+            configurationChangeRecoveryTimestamps.removeAll { recorded in
+                let age = timestamp.timeIntervalSince(recorded)
+                return age < 0 || age >= window
+            }
         }
     }
 
@@ -357,7 +448,10 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
             attributes: .concurrent
         ),
         handoffTimeout: TimeInterval = 5,
-        handoffTimeoutScheduler: HandoffTimeoutScheduler? = nil
+        handoffTimeoutScheduler: HandoffTimeoutScheduler? = nil,
+        maxConfigurationChangeHandoffs: Int = 3,
+        configurationChangeRecoveryWindow: TimeInterval = 30,
+        now: @escaping () -> Date = Date.init
     ) {
         self.seededSystemDefaultRecorder = systemDefaultRecorder
         self.seededAppScopedRecorder = appScopedRecorder
@@ -371,6 +465,9 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
         self.scheduleHandoffTimeout = handoffTimeoutScheduler ?? { delay, workItem in
             lifecycleQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
         }
+        self.maxConfigurationChangeHandoffs = max(0, maxConfigurationChangeHandoffs)
+        self.configurationChangeRecoveryWindow = max(0, configurationChangeRecoveryWindow)
+        self.now = now
         delivery.deliver = { [weak self] audio in self?.onRawPCMSamplesStorage?(audio) }
     }
 
@@ -458,7 +555,18 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
         lifecycleQueue.sync {
             let result = lock.withLock { state -> (MeetingMicRecording?, Child?) in
                 guard state.lifecycleState == .running || state.lifecycleState == .failed else { return (nil, nil) }
-                state.shouldRecoverOnResume = state.lifecycleState == .failed
+                let wasFailed = state.lifecycleState == .failed
+                // An explicit resume after a failure always starts a fresh graph, as upstream
+                // did. It is a user action, so it is not charged to the configuration-change
+                // budget unless it continues a recovery that was already charged.
+                let continuesChargedRecovery = wasFailed
+                    && (state.hasAuthorizedFailureRecovery || state.pending != nil || state.deferredRouteHandoff)
+                state.pausedWhileFailed = wasFailed
+                state.shouldRecoverOnResume = wasFailed
+                state.nextHandoffChargedConfigurationChangeBudget = continuesChargedRecovery
+                    && (state.pending?.countsTowardConfigurationChangeBudget ?? state.nextHandoffChargedConfigurationChangeBudget)
+                state.hasAuthorizedFailureRecovery = false
+                state.deferredRouteHandoff = false
                 state.lifecycleState = .paused
                 state.generation &+= 1
                 let pending = state.pending
@@ -476,17 +584,23 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
 
     func resume() {
         lifecycleQueue.sync {
-            let result = lock.withLock { state -> (recorder: MeetingMicRecording?, shouldRecover: Bool)? in
+            let result = lock.withLock { state -> (recorder: MeetingMicRecording?, wasFailed: Bool, shouldRecover: Bool)? in
                 guard state.lifecycleState == .paused else { return nil }
+                let wasFailed = state.pausedWhileFailed
                 let shouldRecover = state.shouldRecoverOnResume
+                state.pausedWhileFailed = false
                 state.shouldRecoverOnResume = false
-                state.lifecycleState = shouldRecover ? .failed : .running
-                return (state.active?.recorder, shouldRecover)
+                state.hasAuthorizedFailureRecovery = shouldRecover
+                if !shouldRecover {
+                    state.nextHandoffChargedConfigurationChangeBudget = false
+                }
+                state.lifecycleState = wasFailed ? .failed : .running
+                return (state.active?.recorder, wasFailed, shouldRecover)
             }
             guard let result else { return }
             if result.shouldRecover {
                 restartHandoffIfNeeded(force: true)
-            } else {
+            } else if !result.wasFailed {
                 result.recorder?.resume()
                 // The default may have moved while paused, or a replacement for it may have been
                 // cancelled by pause(): compare against the graph that is capturing.
@@ -507,7 +621,13 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
                 state.pendingAudio.removeAll()
                 state.pendingAudioCount = 0
                 state.requestedDefaultInputDeviceID = nil
+                state.pausedWhileFailed = false
                 state.shouldRecoverOnResume = false
+                state.hasAuthorizedFailureRecovery = false
+                state.deferredRouteHandoff = false
+                state.nextHandoffChargedConfigurationChangeBudget = false
+                state.configurationChangeFailedDefaultInputDeviceID = nil
+                state.configurationChangeRecoveryTimestamps.removeAll()
                 return result
             }
             // Poison every child synchronously, before any async cancellation:
@@ -549,7 +669,13 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
                 state.pendingAudio.removeAll()
                 state.pendingAudioCount = 0
                 state.requestedDefaultInputDeviceID = nil
+                state.pausedWhileFailed = false
                 state.shouldRecoverOnResume = false
+                state.hasAuthorizedFailureRecovery = false
+                state.deferredRouteHandoff = false
+                state.nextHandoffChargedConfigurationChangeBudget = false
+                state.configurationChangeFailedDefaultInputDeviceID = nil
+                state.configurationChangeRecoveryTimestamps.removeAll()
                 return result
             }
             invalidateChildrenForTeardown(children)
@@ -662,7 +788,7 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
         alternateDefaultBackend: Bool = false,
         signalRequirement: CandidateSignalRequirement = .callback
     ) -> Bool {
-        let request = lock.withLock { state -> (AudioObjectID, UInt64, ActiveRecorderKind)? in
+        let request = lock.withLock { state -> (AudioObjectID, UInt64, ActiveRecorderKind, Bool)? in
             guard state.lifecycleState == .running || state.lifecycleState == .failed,
                   state.pending == nil,
                   state.startingIDs.isEmpty, state.retiringIDs.isEmpty,
@@ -674,12 +800,24 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
             } else {
                 candidateKind = Self.kind(for: deviceID)
             }
+            let countsTowardConfigBudget: Bool
+            if alternateDefaultBackend {
+                countsTowardConfigBudget = false
+            } else {
+                countsTowardConfigBudget = state.nextHandoffChargedConfigurationChangeBudget
+                state.nextHandoffChargedConfigurationChangeBudget = false
+            }
             state.pendingSignalRequirement = signalRequirement
-            return (deviceID ?? kAudioObjectUnknown, state.generation, candidateKind)
+            return (deviceID ?? kAudioObjectUnknown, state.generation, candidateKind, countsTowardConfigBudget)
         }
-        guard let (encodedDeviceID, generation, candidateKind) = request else { return false }
+        guard let (encodedDeviceID, generation, candidateKind, countsTowardConfigBudget) = request else { return false }
         let deviceID = encodedDeviceID == kAudioObjectUnknown ? nil : encodedDeviceID
-        let candidate = makeChild(deviceID: deviceID, generation: generation, kind: candidateKind)
+        let candidate = makeChild(
+            deviceID: deviceID,
+            generation: generation,
+            kind: candidateKind,
+            countsTowardConfigurationChangeBudget: countsTowardConfigBudget
+        )
         lock.withLock {
             $0.pending = candidate
             $0.pendingAudio.removeAll()
@@ -758,7 +896,8 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
     private func makeChild(
         deviceID: AudioObjectID?,
         generation: UInt64,
-        kind: ActiveRecorderKind? = nil
+        kind: ActiveRecorderKind? = nil,
+        countsTowardConfigurationChangeBudget: Bool = false
     ) -> Child {
         let kind = kind ?? Self.kind(for: deviceID)
         let recorder: MeetingMicRecording
@@ -779,7 +918,8 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
         }
         let child = Child(
             id: UUID(), generation: generation, kind: kind, recorder: recorder, deviceID: deviceID,
-            followedDefaultInputDeviceID: deviceID == nil ? routeSnapshotProvider()?.defaultInputDeviceID : nil
+            followedDefaultInputDeviceID: deviceID == nil ? routeSnapshotProvider()?.defaultInputDeviceID : nil,
+            countsTowardConfigurationChangeBudget: countsTowardConfigurationChangeBudget
         )
         // The recorder owns these callbacks. Capturing Child would retain that
         // same recorder (and its native graph) even after stop or retirement.
@@ -827,44 +967,80 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
     }
 
     private func receive(_ error: Error, from childID: UUID) {
+        let isConfigChange = StreamingMicRecorder.isConfigurationChangeFailure(error)
+        let timestamp = isConfigChange ? now() : Date.distantPast
+        let maxHandoffs = maxConfigurationChangeHandoffs
+        let recoveryWindow = configurationChangeRecoveryWindow
         let role = lock.withLock { state -> (
             isActive: Bool,
             isPending: Bool,
             generation: UInt64,
             failureHandler: ((Error) -> Void)?,
-            shouldRecover: Bool
+            shouldRecover: Bool,
+            budgetExhausted: Bool
         ) in
             if state.pending?.id == childID {
-                return (false, true, state.pending?.generation ?? state.generation, nil, false)
+                return (false, true, state.pending?.generation ?? state.generation, nil, false, false)
             }
             guard state.active?.id == childID else {
-                return (false, false, state.generation, nil, false)
+                return (false, false, state.generation, nil, false, false)
             }
             if state.lifecycleState == .paused {
-                guard !state.shouldRecoverOnResume else {
-                    return (false, false, state.generation, nil, false)
+                guard !state.pausedWhileFailed else {
+                    return (false, false, state.generation, nil, false, false)
                 }
+                state.pausedWhileFailed = true
+                let mayRecover = !isConfigChange || state.admitConfigurationChangeRecovery(
+                    at: timestamp,
+                    maxHandoffs: maxHandoffs,
+                    window: recoveryWindow
+                )
+                // The explicit resume always starts a fresh graph; only an admitted
+                // configuration-change recovery is charged to the budget.
                 state.shouldRecoverOnResume = true
-                return (true, false, state.generation, state.onRecordingFailedStorage, false)
+                state.nextHandoffChargedConfigurationChangeBudget = isConfigChange && mayRecover
+                return (true, false, state.generation, state.onRecordingFailedStorage, false, isConfigChange && !mayRecover)
             }
             guard state.lifecycleState == .running else {
-                return (false, false, state.generation, nil, false)
+                return (false, false, state.generation, nil, false, false)
             }
             state.lifecycleState = .failed
-            let shouldRecover = state.pending == nil
+            let shouldRecover: Bool
+            let budgetExhausted: Bool
+            if state.pending != nil {
+                shouldRecover = false
+                budgetExhausted = false
+            } else if isConfigChange {
+                let admitted = state.admitConfigurationChangeRecovery(
+                    at: timestamp,
+                    maxHandoffs: maxHandoffs,
+                    window: recoveryWindow
+                )
+                shouldRecover = admitted
+                budgetExhausted = !admitted
+                state.nextHandoffChargedConfigurationChangeBudget = admitted
+            } else {
+                shouldRecover = true
+                budgetExhausted = false
+                state.nextHandoffChargedConfigurationChangeBudget = false
+            }
+            state.hasAuthorizedFailureRecovery = shouldRecover
             if shouldRecover, !state.retiringIDs.isEmpty || !state.startingIDs.isEmpty {
                 state.deferredRouteHandoff = true
             }
             if shouldRecover { state.generation &+= 1 }
-            return (true, false, state.generation, state.onRecordingFailedStorage, shouldRecover)
+            return (true, false, state.generation, state.onRecordingFailedStorage, shouldRecover, budgetExhausted)
         }
         if role.isActive {
-            role.failureHandler?(error)
+            if role.budgetExhausted {
+                fputs("[meeting-mic] configuration-change recovery budget exhausted; deferring to health recovery\n", stderr)
+            }
             if role.shouldRecover {
                 lifecycleQueue.async { [weak self] in
                     self?.beginHandoffIfNeeded(force: true)
                 }
             }
+            role.failureHandler?(error)
         } else if role.isPending {
             lifecycleQueue.async { [weak self] in
                 self?.failPendingHandoff(candidateID: childID, generation: role.generation, error: error)
@@ -896,6 +1072,8 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
             }
             state.active = candidate
             state.pending = nil
+            state.hasAuthorizedFailureRecovery = false
+            state.configurationChangeFailedDefaultInputDeviceID = nil
             // The active graph now carries the default it was built for.
             state.requestedDefaultInputDeviceID = nil
             state.lifecycleState = .running
@@ -912,13 +1090,30 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
     }
 
     private func failPendingHandoff(candidateID: UUID, generation: UInt64, error: Error) {
+        let isConfigChange = StreamingMicRecorder.isConfigurationChangeFailure(error)
+        let timestamp = isConfigChange ? now() : Date.distantPast
+        let maxHandoffs = maxConfigurationChangeHandoffs
+        let recoveryWindow = configurationChangeRecoveryWindow
         let result = lock.withLock { state -> (candidate: Child, isTerminalRecovery: Bool)? in
             guard state.generation == generation,
                   state.pending?.id == candidateID,
                   let candidate = state.pending else { return nil }
+            if isConfigChange {
+                if candidate.deviceID == nil, let failedDefault = candidate.followedDefaultInputDeviceID {
+                    state.configurationChangeFailedDefaultInputDeviceID = failedDefault
+                }
+                if !candidate.countsTowardConfigurationChangeBudget {
+                    state.recordConfigurationChangeRecoveryAttempt(
+                        at: timestamp,
+                        maxHandoffs: maxHandoffs,
+                        window: recoveryWindow
+                    )
+                }
+            }
             state.pending = nil
             state.pendingAudio.removeAll()
             state.pendingAudioCount = 0
+            state.hasAuthorizedFailureRecovery = false
             // The request was not served: the next notification for this default retries it.
             state.requestedDefaultInputDeviceID = nil
             state.retiringIDs.insert(candidate.id)
@@ -996,15 +1191,29 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
     }
 
     private static func makeSystemDefaultRecorder() -> MeetingMicRecording {
-        StreamingMeetingMicRecorderAdapter(
-            recorder: StreamingMicRecorder(
-                directoryName: "muesli-meeting-mic",
-                recoversFromInputConfigurationChanges: true,
-                // This outer recorder owns route recovery. A child restart can
-                // itself emit another configuration-change notification and
-                // create an unbounded aggregate-device rebuild loop.
-                observesInputConfigurationChanges: false
-            ),
+        testing_makeSystemDefaultRecorder()
+    }
+
+    static func testing_makeSystemDefaultRecorder(
+        directoryName: String = "muesli-meeting-mic",
+        configChangeSettleDelay: TimeInterval = 1.5,
+        makeEngine: @escaping () -> AVAudioEngine = { AVAudioEngine() },
+        configureRecorder: ((StreamingMicRecorder) -> Void)? = nil
+    ) -> MeetingMicRecording {
+        let recorder = StreamingMicRecorder(
+            directoryName: directoryName,
+            recoversFromInputConfigurationChanges: true,
+            // This outer recorder owns route recovery. A child restart can
+            // itself emit another configuration-change notification and
+            // create an unbounded aggregate-device rebuild loop; report the
+            // stopped graph once so the outer recorder runs a bounded handoff.
+            reportsInputConfigurationChangesAsFailure: true,
+            makeEngine: makeEngine
+        )
+        recorder.configChangeSettleDelay = configChangeSettleDelay
+        configureRecorder?(recorder)
+        return StreamingMeetingMicRecorderAdapter(
+            recorder: recorder,
             kind: .systemDefaultStreaming
         )
     }
@@ -1016,7 +1225,7 @@ final class RouteAwareMeetingMicRecorder: MeetingMicRecording {
                 fallback: StreamingMicRecorder(
                     directoryName: "muesli-meeting-mic-app-scoped-fallback",
                     recoversFromInputConfigurationChanges: true,
-                    observesInputConfigurationChanges: false
+                    reportsInputConfigurationChangesAsFailure: true
                 )
             ),
             kind: .appScopedAudioQueue

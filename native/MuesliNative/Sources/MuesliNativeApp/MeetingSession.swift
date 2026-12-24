@@ -104,6 +104,8 @@ struct MeetingSessionResult {
     let systemRecordingURL: URL?
     let templateSnapshot: MeetingTemplateSnapshot
     var visualContext: String? = nil
+    /// Failed checkpoints keep their final audio until the transcript is saved.
+    var uncheckpointedChunkURLs: [URL] = []
 }
 
 extension MeetingSessionResult {
@@ -132,7 +134,8 @@ extension MeetingSessionResult {
             retainedRecordingError: retainedRecordingError,
             systemRecordingURL: systemRecordingURL,
             templateSnapshot: templateSnapshot,
-            visualContext: newVisualContext ?? visualContext
+            visualContext: newVisualContext ?? visualContext,
+            uncheckpointedChunkURLs: uncheckpointedChunkURLs
         )
     }
 }
@@ -155,7 +158,7 @@ enum MeetingProcessingStage {
     }
 }
 
-private enum MeetingTranscriptRecoveryResult {
+enum MeetingTranscriptRecoveryResult {
     case none
     case append([SpeechSegment])
     case replace([SpeechSegment])
@@ -261,7 +264,8 @@ final class MeetingSession {
     /// Formatted notes of the predecessor meeting when this session records a
     /// follow-up; injected into the summary prompt for action-item carry-forward.
     var previousMeetingNotes: String?
-    var onChunkTranscribed: (([SpeechSegment], String) -> Void)?
+    /// Await checkpointing before cleaning up final chunk audio.
+    var onChunkTranscribed: (([SpeechSegment], String) async throws -> Void)?
     /// Display-only streaming partial for a source ("You"/"Others", tail text).
     /// Empty text clears the source's tail. Called on a background thread.
     var onPartialTranscript: ((String, String) -> Void)?
@@ -640,6 +644,7 @@ final class MeetingSession {
     // model downloads, or ASR requests. Only capture drivers and chunk ASR are
     // substituted; production pause/resume/discard and queue ordering are used.
     var testingConsumeChunk: ((String, URL, MeetingChunkTimingSnapshot) -> Void)?
+    var testingForceFullSystemFallback = false
 
     func testingStartCapture() async throws {
         do {
@@ -665,6 +670,10 @@ final class MeetingSession {
 
     func testingInstallMicPartial(_ session: MeetingStreamingPartialSession) {
         partialSessionsStorage.withLock { $0.mic = session }
+    }
+
+    func testingInstallSystemPartial(_ session: MeetingStreamingPartialSession) {
+        partialSessionsStorage.withLock { $0.system = session }
     }
 
     /// The in-progress mic diarization track, while capture is running.
@@ -779,7 +788,7 @@ final class MeetingSession {
         fputs("[meeting] recording discarded\n", stderr)
     }
 
-    func stop(template: MeetingTemplateSnapshot? = nil, onRecordingReady: ((URL?, Error?) async -> Void)? = nil) async throws -> MeetingSessionResult {
+    func stop(template: MeetingTemplateSnapshot? = nil, onFinalChunksCheckpointed: (() async -> Void)? = nil, onRecordingReady: ((URL?, Error?) async -> Void)? = nil) async throws -> MeetingSessionResult {
         let selected = currentBackend()
         let finalBackend: BackendOption = config.enableLiveStreamingPartials && config.resolvedMeetingLiveCaptionBackend.producesFinalTranscript
             ? (config.resolvedMeetingLiveCaptionBackend == .appleSpeech ? .appleSpeechAnalyzer : .nemotron35Multilingual) : selected
@@ -876,10 +885,12 @@ final class MeetingSession {
             systemTailFinalized = finalSystemText != nil
             if !systemTailFinalized { systemStreamingCoverageIsComplete.withLock { $0 = false } }
             if let finalMicText, let timing = lastChunkTiming {
-                micSegments.append(contentsOf: Self.segmentsFromFinalizedText(finalMicText, timing: timing))
+                let segments = Self.segmentsFromFinalizedText(finalMicText, timing: timing)
+                micSegments.append(contentsOf: segments)
             }
             if let finalSystemText, let timing = lastSystemChunkTiming {
-                systemSegments.append(contentsOf: Self.segmentsFromFinalizedText(finalSystemText, timing: timing))
+                let segments = Self.segmentsFromFinalizedText(finalSystemText, timing: timing)
+                systemSegments.append(contentsOf: segments)
             }
             stopPartialSessions()
         }
@@ -892,8 +903,6 @@ final class MeetingSession {
                 isFinalChunk: true
             )
             micSegments.append(contentsOf: finalMicSegments)
-        } else if let lastRawMicURL {
-            try? FileManager.default.removeItem(at: lastRawMicURL)
         }
 
         if let lastSystemChunkURL {
@@ -928,8 +937,24 @@ final class MeetingSession {
                     fputs("[meeting] final system chunk transcription failed: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
                 }
             }
-            try? FileManager.default.removeItem(at: lastSystemChunkURL)
         }
+
+        var finalChunksNeedRecovery = false
+        for (segments, speaker) in [(micSegments, "You"), (systemSegments, "Others")] where !segments.isEmpty {
+            do {
+                try await onChunkTranscribed?(segments, speaker)
+            } catch {
+                finalChunksNeedRecovery = true
+                fputs("[meeting] final \(speaker) checkpoint failed; preserving chunk audio until completion: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
+            }
+        }
+        if !finalChunksNeedRecovery {
+            cleanupTemporaryChunkURLs(lastRawMicURL, lastSystemChunkURL)
+        }
+
+        // Combining resumed audio may re-encode a long earlier clip. Keep that
+        // separate from the early save and checkpoint both final chunks first.
+        await onFinalChunksCheckpointed?()
 
         var diarizationSegments: [TimedSpeakerSegment]?
         if let systemAudioURL {
@@ -1119,7 +1144,8 @@ final class MeetingSession {
             retainedRecordingError: retainedRecordingWriterError,
             systemRecordingURL: systemAudioURL,
             templateSnapshot: templateSnapshot,
-            visualContext: visualContext.isEmpty ? nil : visualContext
+            visualContext: visualContext.isEmpty ? nil : visualContext,
+            uncheckpointedChunkURLs: finalChunksNeedRecovery ? [lastRawMicURL, lastSystemChunkURL].compactMap({ $0 }) : []
         )
     }
 
@@ -1214,7 +1240,7 @@ final class MeetingSession {
                 guard self.micChunkCollector.retire(id: retireID, segments: resolvedSegments) else { return }
                 self.commitMicPartialSegment(id: retireID)
                 guard !resolvedSegments.isEmpty else { return }
-                self.onChunkTranscribed?(resolvedSegments, "You")
+                try? await self.onChunkTranscribed?(resolvedSegments, "You")
             }
         } else {
             task.cancel()
@@ -1307,7 +1333,7 @@ final class MeetingSession {
                 guard self.systemChunkCollector.retire(id: retireID, segments: resolvedSegments) else { return }
                 self.commitSystemPartialSegment(id: retireID)
                 guard !resolvedSegments.isEmpty else { return }
-                self.onChunkTranscribed?(resolvedSegments, "Others")
+                try? await self.onChunkTranscribed?(resolvedSegments, "Others")
             }
         } else {
             task.cancel()
@@ -1468,7 +1494,7 @@ final class MeetingSession {
         isFinalChunk: Bool
     ) async -> [SpeechSegment] {
         defer {
-            cleanupTemporaryChunkURLs(rawURL)
+            if !isFinalChunk { cleanupTemporaryChunkURLs(rawURL) }
         }
 
         guard let chunkTiming, let rawURL else { return [] }
@@ -1477,12 +1503,13 @@ final class MeetingSession {
         let chunkDuration = chunkTiming.durationSeconds
         let logPrefix = isFinalChunk ? "[meeting] transcribing final mic chunk" : "[meeting] transcribing mic chunk"
 
-        return await transcribeMicChunk(
+        let segments = await transcribeMicChunk(
             at: rawURL,
             chunkOffset: chunkOffset,
             chunkDuration: chunkDuration,
             logPrefix: logPrefix
         ) ?? []
+        return segments
     }
 
     private func transcribeMicChunk(
@@ -1556,12 +1583,22 @@ final class MeetingSession {
     ) async -> MeetingTranscriptRecoveryResult {
         let totalDuration = durationSeconds(from: meetingStart, to: endTime)
 
+        #if DEBUG
+        if testingForceFullSystemFallback {
+            return await fallbackToFullSessionSystemTranscription(
+                systemAudioURL: systemAudioURL, meetingDuration: totalDuration,
+                existingSystemSegments: existingSystemSegments
+            )
+        }
+        #endif
+
         guard let vadManager = await transcriptionCoordinator.getVadManager() else {
             if existingSystemSegments.isEmpty {
-                return .replace(await fallbackToFullSessionSystemTranscription(
+                return await fallbackToFullSessionSystemTranscription(
                     systemAudioURL: systemAudioURL,
-                    meetingDuration: totalDuration
-                ))
+                    meetingDuration: totalDuration,
+                    existingSystemSegments: existingSystemSegments
+                )
             }
             return .none
         }
@@ -1584,10 +1621,11 @@ final class MeetingSession {
                 return .none
             case .fullFallback(let reason):
                 fputs("[meeting] transcript health triggered full system fallback: \(reason)\n", stderr)
-                return .replace(await fallbackToFullSessionSystemTranscription(
+                return await fallbackToFullSessionSystemTranscription(
                     systemAudioURL: systemAudioURL,
-                    meetingDuration: totalDuration
-                ))
+                    meetingDuration: totalDuration,
+                    existingSystemSegments: existingSystemSegments
+                )
             case .selectiveRepair(let repairSegments):
                 guard !repairSegments.isEmpty else { return .none }
 
@@ -1626,10 +1664,11 @@ final class MeetingSession {
         } catch {
             fputs("[meeting] system repair pass failed: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
             if existingSystemSegments.isEmpty {
-                return .replace(await fallbackToFullSessionSystemTranscription(
+                return await fallbackToFullSessionSystemTranscription(
                     systemAudioURL: systemAudioURL,
-                    meetingDuration: totalDuration
-                ))
+                    meetingDuration: totalDuration,
+                    existingSystemSegments: existingSystemSegments
+                )
             }
             return .none
         }
@@ -1637,8 +1676,9 @@ final class MeetingSession {
 
     private func fallbackToFullSessionSystemTranscription(
         systemAudioURL: URL,
-        meetingDuration: Double
-    ) async -> [SpeechSegment] {
+        meetingDuration: Double,
+        existingSystemSegments: [SpeechSegment]
+    ) async -> MeetingTranscriptRecoveryResult {
         fputs("[meeting] no system chunks survived, falling back to full-session system transcription\n", stderr)
         do {
             let result = try await transcriptionCoordinator.transcribeMeeting(
@@ -1651,14 +1691,17 @@ final class MeetingSession {
                 parakeetLanguage: config.resolvedParakeetLanguage,
                 appleSpeechLanguage: config.resolvedAppleSpeechLanguage
             )
-            return normalizeSystemTranscription(
+            let segments = normalizeSystemTranscription(
                 result: result,
                 startTime: 0,
                 endTime: meetingDuration
             )
+            let existingWordCount = existingSystemSegments.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
+            let recoveredWordCount = segments.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
+            return segments.isEmpty || recoveredWordCount < existingWordCount ? .none : .replace(segments)
         } catch {
             fputs("[meeting] full-session system fallback transcription failed: \(ContentPrivacy.shared.logDescription(error))\n", stderr)
-            return []
+            return .none
         }
     }
 }
