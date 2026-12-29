@@ -123,6 +123,7 @@ case "${shard}" in
       DictationCaptureHealthTests
       DictationStartupWatchdogTests
       DictationAudioSessionManagerTests
+      DictationCancelRecoveryTests
       RouteAwareDictationRecorderTests
       DictationStreamingRecoveryIntegrationTests
       DictationRecoveryTests
