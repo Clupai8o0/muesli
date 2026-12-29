@@ -939,6 +939,12 @@ final class MeetingSession {
             }
         }
 
+        // A chunk still transcribing when the collectors close never reaches the
+        // retirement path that checkpoints it. Let earlier chunks retire first.
+        async let earlierMicChunks: Void = micChunkCollector.waitUntilRetired()
+        async let earlierSystemChunks: Void = systemChunkCollector.waitUntilRetired()
+        _ = await (earlierMicChunks, earlierSystemChunks)
+
         var finalChunksNeedRecovery = false
         for (segments, speaker) in [(micSegments, "You"), (systemSegments, "Others")] where !segments.isEmpty {
             do {
