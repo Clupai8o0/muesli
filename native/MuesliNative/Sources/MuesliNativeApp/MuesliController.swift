@@ -928,8 +928,9 @@ public final class MuesliController: NSObject {
     private var microphoneStartupWarning: (id: UUID, manager: DictationAudioSessionManager, alert: NSAlert)?
     private var activeDictationAudioSessionID: UUID?
     private var pendingDictationStopSessionID: UUID?
-    /// A cancelled take that is being stopped so its WAV can go to recovery.
-    private var pendingCancelledRecording: CancelledDictationRecording?
+    /// Cancelled takes being stopped so their WAVs can go to recovery, by audio
+    /// session. A slow stop may still be pending when the next take is cancelled.
+    private var pendingCancelledRecordings: [UUID: CancelledDictationRecording] = [:]
     /// Cancelled takes still being copied into recovery. Clear History waits for them.
     private var cancelRecoveryWritesInFlight = 0
     /// In-flight transcriptions the user cancelled; their WAV goes to recovery.
@@ -8078,7 +8079,7 @@ public final class MuesliController: NSObject {
     func clearDictationHistory() -> Task<Void, Never>? {
         guard dictationRecoveryTask == nil, dictationState == .idle,
               appState.activeAudioImportCount == 0, discardingDictationRecoveryIDs.isEmpty,
-              pendingCancelledRecording == nil, cancelRecoveryWritesInFlight == 0,
+              pendingCancelledRecordings.isEmpty, cancelRecoveryWritesInFlight == 0,
               userCancelledTranscriptionIDs.isEmpty else {
             presentErrorAlert(title: "Dictation is in progress",
                               message: "Finish or cancel the current dictation, recovery, or audio import before clearing history.")
@@ -13389,8 +13390,7 @@ public final class MuesliController: NSObject {
             statusBarController?.setStatus("Mic waiting for speech")
         case .stopped(let eventSessionID, let wavURL):
             endMeetingDictationExclusion(sessionID: eventSessionID)
-            if let kept = pendingCancelledRecording, kept.sessionID == eventSessionID {
-                pendingCancelledRecording = nil
+            if let eventSessionID, let kept = pendingCancelledRecordings.removeValue(forKey: eventSessionID) {
                 keepCancelledRecording(wavURL: wavURL, kept)
                 break
             }
@@ -13422,10 +13422,10 @@ public final class MuesliController: NSObject {
             SoundController.playDictationInsert(enabled: shouldPlayDictationLifecycleSounds)
         case .cancelled(let sessionID, _):
             endMeetingDictationExclusion(sessionID: sessionID)
-            if pendingCancelledRecording?.sessionID == sessionID { pendingCancelledRecording = nil }
+            if let sessionID { pendingCancelledRecordings[sessionID] = nil }
         case .failed(let eventSessionID, let error):
             endMeetingDictationExclusion(sessionID: eventSessionID)
-            if pendingCancelledRecording?.sessionID == eventSessionID { pendingCancelledRecording = nil }
+            if let eventSessionID { pendingCancelledRecordings[eventSessionID] = nil }
             // A later take may already be transcribing when this event arrives.
             guard let eventSessionID, activeDictationAudioSessionID == eventSessionID,
                   computerUseCommandStartedAt == nil, quilStartedAt == nil,
@@ -14180,6 +14180,7 @@ public final class MuesliController: NSObject {
             dictationStartedAt = nil
             return
         }
+        let keptStreamingText = keepInterruptedStreamingText()
         isNemotron35Streaming = false
         _streamingDictationController = nil
         nemotron35StreamingSessionID = nil
@@ -14194,6 +14195,9 @@ public final class MuesliController: NSObject {
         meetingMonitor.refreshState()
         finishDictationLatencyTrace("nemotron_runtime_failed")
         syncDictationRecorderWarmup(intent: .idlePrewarm(.backendRecovery))
+        if keptStreamingText {
+            indicator.showWarning("Streaming stopped early. Recognized text kept in Dictations.", icon: "!", duration: 4)
+        }
     }
 
     private func handleCancel(source: DictationCancelSource = .explicit) {
@@ -14206,16 +14210,20 @@ public final class MuesliController: NSObject {
         if shouldIgnoreDictationCleanupForComputerUseActivity() { return }
         let isCancellingTranscription = dictationState == .transcribing
             && dictationTranscriptionTask != nil
+        // A stopped Nemotron stream still draining its last words is protected
+        // from a refused key press the same way.
+        let isCancellingStreamFinalization = dictationState == .transcribing && isNemotron35Streaming
         if DictationStartAdmissionPolicy.shouldIgnoreCancel(
             source: source,
-            ignoresBlockedStartCleanup: shouldIgnoreCleanupAfterBlockedDictationStart,
-            isCancellingTranscription: isCancellingTranscription
+            ignoresBlockedStartCleanup: shouldIgnoreCleanupAfterBlockedDictationStart || isCancellingStreamFinalization,
+            isCancellingTranscription: isCancellingTranscription || isCancellingStreamFinalization
         ) {
             fputs("[muesli-native] ignoring dictation cancel because start was blocked\n", stderr)
             return
         }
         fputs("[muesli-native] cancel\n", stderr)
         let keptRecording = cancelledRecordingToKeep()
+        let keptStreamingText = keepInterruptedStreamingText()
         if isCancellingTranscription, let id = dictationTranscriptionTask?.id {
             userCancelledTranscriptionIDs.insert(id)
         }
@@ -14240,7 +14248,7 @@ public final class MuesliController: NSObject {
             // Stop rather than discard: the stopped WAV goes to recovery, never to
             // transcription or paste (see the .stopped handler). A Stop already
             // in flight hands its WAV over the same way.
-            pendingCancelledRecording = keptRecording
+            pendingCancelledRecordings[keptRecording.sessionID] = keptRecording
             if !keptRecording.stopAlreadyRequested { dictationAudioSessionManager.stop() }
         } else {
             dictationAudioSessionManager.cancel(reason: "user-cancel")
@@ -14255,10 +14263,34 @@ public final class MuesliController: NSObject {
         meetingMonitor.refreshState()
         finishDictationLatencyTrace("cancelled")
         syncDictationRecorderWarmup(intent: .postDictation(.cancel))
+        if keptStreamingText {
+            indicator.showWarning("Cancelled. Recognized text kept in Dictations.", icon: "!", duration: 4)
+        }
+    }
+
+    /// A streaming take has no WAV to recover once its controller is cancelled,
+    /// so save the text recognized so far to history. Never pastes. Call before
+    /// the streaming state and output mode are cleared. Returns whether text was saved.
+    private func keepInterruptedStreamingText() -> Bool {
+        guard isNemotron35Streaming, !isDictationTestMode,
+              ContentPrivacy.shared.permits(dictationPrivacy) else { return false }
+        let text = TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(previousStreamText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        let startedAt = dictationStartedAt ?? pendingDictationStopStartedAt ?? Date()
+        let backend = BackendOption.nemotron35Multilingual
+        return finishStandardDictationBookkeeping(
+            text: text, duration: max(Date().timeIntervalSince(startedAt), 0), appContext: "",
+            startedAt: startedAt, outputMode: currentDictationOutputMode, targetApp: nil,
+            backend: backend.backend, bodhanMeasurement: nil,
+            transcriptionModel: DictationModelIdentity(backend: backend.backend, model: backend.model, name: backend.label),
+            finishAnalytics: false, privacySession: dictationPrivacy
+        )
     }
 
     /// The current take, when a cancel should keep it for recovery instead of
-    /// discarding it. Startup-pending, streaming and test takes are discarded.
+    /// discarding it. Startup-pending and test takes are discarded; streaming
+    /// takes have no WAV here and keep their text instead.
     private func cancelledRecordingToKeep() -> CancelledDictationRecording? {
         guard !isNemotron35Streaming else { return nil }
         let take: (sessionID: UUID, startedAt: Date, stopAlreadyRequested: Bool)
@@ -14268,6 +14300,7 @@ public final class MuesliController: NSObject {
         } else if let startedAt = dictationStartedAt,
                   let sessionID = dictationAudioSessionManager.currentSessionID,
                   sessionID == activeDictationAudioSessionID,
+                  !dictationAudioSessionManager.isRetiringStartup,
                   !dictationAudioSessionManager.isStartupPending(sessionID) {
             take = (sessionID, startedAt, false)
         } else {
@@ -14288,9 +14321,14 @@ public final class MuesliController: NSObject {
     private func keepCancelledRecording(wavURL: URL?, _ kept: CancelledDictationRecording) {
         guard let wavURL else { return }
         let modelName = selectedBackend.label
+        let saveID = UUID()
         cancelRecoveryWritesInFlight += 1
-        Task { [weak self] in
-            defer { self?.cancelRecoveryWritesInFlight -= 1 }
+        // Quitting waits for these saves, so the copy is not cut short.
+        pendingDictationAudioSaves[saveID] = Task { [weak self] in
+            defer {
+                self?.cancelRecoveryWritesInFlight -= 1
+                self?.pendingDictationAudioSaves[saveID] = nil
+            }
             let outcome = await self?.saveCancelledRecording(copyOf: wavURL, startedAt: kept.startedAt,
                 duration: kept.duration, modelName: modelName, privacy: kept.privacy) ?? .nothingToKeep
             if outcome == .failed, ContentPrivacy.shared.permits(kept.privacy) {
@@ -14302,8 +14340,8 @@ public final class MuesliController: NSObject {
     }
 
     /// Called from a transcription task's cancellation path. Returns nil when the
-    /// user did not cancel this transcription; otherwise whether recovery
-    /// failed, in which case the caller must keep the original WAV.
+    /// user did not cancel this transcription. On `.failed` the caller must keep
+    /// the original WAV.
     private func keepUserCancelledTranscription(id: UUID, wavURL: URL, startedAt: Date, duration: TimeInterval,
                                                 modelName: String, privacy: ContentPrivacy.Session?) async -> CancelledRecordingOutcome? {
         guard userCancelledTranscriptionIDs.remove(id) != nil else { return nil }
@@ -14519,6 +14557,7 @@ public final class MuesliController: NSObject {
             let sessionID = nemotron35StreamingSessionID
             if #available(macOS 15, *), let controller = _streamingDictationController as? StreamingDictationController {
                 setState(.transcribing)
+                pendingDictationStopStartedAt = startedAt
                 let keepAudio = config.shouldRetainDictationAudio(duration: Date().timeIntervalSince(startedAt))
                     && ContentPrivacy.shared.permits(dictationPrivacy) && !isDictationTestMode
                 var recording: DictationRecordingFile?
@@ -14565,6 +14604,7 @@ public final class MuesliController: NSObject {
         // user cancel, so the words are not lost. Computer Use and Quil takes are
         // commands, not text, and are discarded as before.
         let keptRecording = hasComputerUseActivity || hasQuilActivity ? nil : cancelledRecordingToKeep()
+        let keptStreamingText = keepInterruptedStreamingText()
         cancelHostedDictation()
 
         if hasComputerUseActivity {
@@ -14587,7 +14627,7 @@ public final class MuesliController: NSObject {
             dictationAudioSessionManager.endExternalSession(reason: "meeting-active")
         } else if let keptRecording {
             // Stop rather than discard; the .stopped handler copies the WAV to recovery.
-            pendingCancelledRecording = keptRecording
+            pendingCancelledRecordings[keptRecording.sessionID] = keptRecording
             if !keptRecording.stopAlreadyRequested { dictationAudioSessionManager.stop() }
         } else if dictationAudioSessionManager.hasActiveSession {
             dictationAudioSessionManager.cancel(reason: "meeting-active")
@@ -14608,6 +14648,9 @@ public final class MuesliController: NSObject {
         meetingMonitor.refreshState()
         finishDictationLatencyTrace("meeting_active_cancel")
         syncDictationRecorderWarmup(intent: .idlePrewarm(.meetingStateChanged))
+        if keptStreamingText {
+            indicator.showWarning("Dictation stopped. Recognized text kept in Dictations.", icon: "!", duration: 4)
+        }
     }
     private func finishNemotronStreamingStop(
         finalText: String,
@@ -14627,6 +14670,7 @@ public final class MuesliController: NSObject {
         _streamingDictationController = nil
         nemotron35StreamingSessionID = nil
         previousStreamText = ""
+        pendingDictationStopStartedAt = nil
         let duration = max(Date().timeIntervalSince(startedAt), 0)
         let outputMode = currentDictationOutputMode
         fputs("[muesli-native] Nemotron streaming stop, got \(finalText.count) chars\n", stderr)
