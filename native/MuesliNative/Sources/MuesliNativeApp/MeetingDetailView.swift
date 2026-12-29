@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import MuesliCore
 
@@ -129,6 +130,8 @@ struct MeetingDetailView: View {
     @State private var showNewFolderPrompt = false
     @State private var newFolderName = ""
     @State private var threadContext: MeetingThreadContext?
+    @State private var mediaMode = "Screen"
+    @State private var playbackRequest: MeetingPlaybackRequest?
 
     init(
         meeting: MeetingRecord?,
@@ -286,7 +289,8 @@ struct MeetingDetailView: View {
     private func header(_ meeting: MeetingRecord) -> some View {
         if usesCompactQuickNotes {
             compactQuickNotesHeader(meeting)
-            MeetingMediaView(meeting: meeting, controller: controller, appState: appState, showsStartControl: !isInProgress)
+            MeetingMediaView(meeting: meeting, controller: controller, appState: appState, showsStartControl: !isInProgress,
+                             mode: $mediaMode, playbackRequest: $playbackRequest)
                 .padding(.horizontal, 20)
         } else {
             standardHeader(meeting)
@@ -329,7 +333,8 @@ struct MeetingDetailView: View {
 
             threadBreadcrumb
 
-            MeetingMediaView(meeting: meeting, controller: controller, appState: appState, showsStartControl: !isInProgress)
+            MeetingMediaView(meeting: meeting, controller: controller, appState: appState, showsStartControl: !isInProgress,
+                             mode: $mediaMode, playbackRequest: $playbackRequest)
 
             activeMeetingAudioWarningBanner(for: meeting)
 
@@ -772,7 +777,10 @@ struct MeetingDetailView: View {
                         .allowsHitTesting(documentMode == .notes)
                         .accessibilityHidden(documentMode != .notes)
 
-                    MeetingTranscriptView(transcript: meeting.rawTranscript, highlightedRange: sourceTarget.flatMap { $0.showsTranscript ? $0.locate(in: meeting.rawTranscript) : nil })
+                    MeetingTranscriptView(transcript: meeting.rawTranscript, highlightedRange: sourceTarget.flatMap { $0.showsTranscript ? $0.locate(in: meeting.rawTranscript) : nil },
+                                          hasRetainedMedia: hasRetainedMedia(for: meeting),
+                                          onPlay: { playPassage($0, in: $1, of: meeting) })
+                        .id(meeting.id)
                         .opacity(documentMode == .transcript ? 1 : 0)
                         .allowsHitTesting(documentMode == .transcript)
                         .accessibilityHidden(documentMode != .transcript)
@@ -785,6 +793,81 @@ struct MeetingDetailView: View {
             .padding(.bottom, 24)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
+    }
+
+    private func retainedAudioURL(for meeting: MeetingRecord) -> URL? {
+        guard let path = meeting.savedRecordingPath, FileManager.default.fileExists(atPath: path) else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
+    private func videoClips(for meeting: MeetingRecord) -> [VisualMemoryItem] {
+        controller.visualMemory.items
+            .filter { $0.meetingID == meeting.id && $0.kind == .meetingVideo }
+            .sorted { $0.capturedAt < $1.capturedAt }
+    }
+
+    private func isVideoAvailable(_ clip: VisualMemoryItem) -> Bool {
+        controller.visualMemory.mediaURL(clip).map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+    }
+
+    private func hasRetainedMedia(for meeting: MeetingRecord) -> Bool {
+        retainedAudioURL(for: meeting) != nil || videoClips(for: meeting).contains { isVideoAvailable($0) }
+    }
+
+    /// Starts playback at a transcript passage. Returns a message to show beside
+    /// the passage when no retained recording covers it.
+    private func playPassage(_ message: TranscriptChatMessage, in messages: [TranscriptChatMessage], of meeting: MeetingRecord) -> String? {
+        let unavailable = "No recording kept for this part"
+        guard let meetingStart = MeetingBrowserLogic.parseDate(meeting.startTime) else { return unavailable }
+        let timeline = MeetingPlaybackTimeline.passages(
+            in: messages, meetingStart: meetingStart, meetingDuration: meeting.durationSeconds
+        )
+        guard let time = timeline.times[message.id] else { return unavailable }
+
+        let videos = videoClips(for: meeting).map { clip in
+            MeetingPlaybackClip(id: clip.id, start: clip.capturedAt.timeIntervalSince(meetingStart),
+                                duration: clip.duration, isAvailable: isVideoAvailable(clip))
+        }
+        var videoTarget = MeetingPlaybackTimeline.target(at: time, in: videos)
+        // Stamps carry no date, so a session resumed days later is matched by time of day.
+        if videoTarget == .noMedia, timeline.resumedIDs.contains(message.id), let lastStart = videos.last?.start {
+            var shifted = time + MeetingPlaybackTimeline.day
+            while videoTarget == .noMedia, shifted <= lastStart + MeetingPlaybackTimeline.day {
+                videoTarget = MeetingPlaybackTimeline.target(at: shifted, in: videos)
+                shifted += MeetingPlaybackTimeline.day
+            }
+        }
+
+        var audioTarget = MeetingPlaybackTarget.noMedia
+        var audioDuration: TimeInterval?
+        if let url = retainedAudioURL(for: meeting), let file = try? AVAudioFile(forReading: url) {
+            let duration = Double(file.length) / max(file.processingFormat.sampleRate, 1)
+            // A resumed meeting keeps only its latest session's audio.
+            let start = timeline.isElapsed ? 0 : timeline.lastSessionStart ?? 0
+            audioDuration = duration
+            audioTarget = MeetingPlaybackTimeline.target(
+                at: time, in: [MeetingPlaybackClip(id: "audio", start: start, duration: duration, isAvailable: true)]
+            )
+        }
+
+        // Transcript time stops while a meeting is paused and so does the audio
+        // file, but video clips are placed by wall clock. Prefer audio when they differ.
+        let wasPaused = timeline.lastSessionStart == nil
+            && audioDuration.map { meeting.durationSeconds - $0 > 5 } ?? false
+        let prefersAudio = mediaMode == "Audio" || timeline.isElapsed || wasPaused
+        let audio = playbackDestination(for: audioTarget) { _, offset in .audio(offset: offset) }
+        let video = playbackDestination(for: videoTarget) { id, offset in .video(clipID: id, offset: offset) }
+        guard let chosen = prefersAudio ? (audio ?? video) : (video ?? audio) else { return unavailable }
+        playbackRequest = MeetingPlaybackRequest(destination: chosen)
+        return nil
+    }
+
+    private func playbackDestination(
+        for target: MeetingPlaybackTarget,
+        make: (String, TimeInterval) -> MeetingPlaybackRequest.Destination
+    ) -> MeetingPlaybackRequest.Destination? {
+        guard case .clip(let id, let offset) = target else { return nil }
+        return make(id, offset)
     }
 
     private var documentModePicker: some View {
@@ -2159,6 +2242,7 @@ struct MeetingDetailView: View {
         if meetingChanged {
             hasNotesSelection = false
             showRecordingDetails = false
+            playbackRequest = nil
             documentMode = meeting.map(Self.defaultDocumentMode(for:)) ?? .notes
             isEditingNotes = false
             editingNotesCitation = nil
@@ -2517,11 +2601,22 @@ private struct RelatedMeetingsSection: View {
 private struct MeetingTranscriptView: View {
     let transcript: String
     var highlightedRange: NSRange? = nil
+    let hasRetainedMedia: Bool
+    /// Plays a passage; returns a message when it has no recording.
+    let onPlay: (TranscriptChatMessage, [TranscriptChatMessage]) -> String?
     @State private var messages: [TranscriptChatMessage]
+    @State private var playbackNotice: (messageID: Int, text: String)?
 
-    init(transcript: String, highlightedRange: NSRange? = nil) {
+    init(
+        transcript: String,
+        highlightedRange: NSRange? = nil,
+        hasRetainedMedia: Bool,
+        onPlay: @escaping (TranscriptChatMessage, [TranscriptChatMessage]) -> String?
+    ) {
         self.transcript = transcript
         self.highlightedRange = highlightedRange
+        self.hasRetainedMedia = hasRetainedMedia
+        self.onPlay = onPlay
         _messages = State(initialValue: TranscriptChatMessage.messages(from: transcript))
     }
 
@@ -2537,7 +2632,12 @@ private struct MeetingTranscriptView: View {
                         .padding(MuesliTheme.spacing24)
                 } else {
                     ForEach(messages) { message in
-                        TranscriptChatBubble(message: message)
+                        TranscriptChatBubble(
+                            message: message,
+                            looksPlayable: hasRetainedMedia,
+                            notice: playbackNotice?.messageID == message.id ? playbackNotice?.text : nil,
+                            onPlay: MeetingPlaybackTimeline.secondsOfDay(message.timestamp) == nil ? nil : { play(message) }
+                        )
                             .background(message.id == highlightedMessageID ? MuesliTheme.surfaceSelected : Color.clear)
                             .id(message.id)
                     }
@@ -2552,9 +2652,15 @@ private struct MeetingTranscriptView: View {
         .onChange(of: highlightedRange) { _, _ in if let id = highlightedMessageID { proxy.scrollTo(id, anchor: .center) } }
         .onChange(of: transcript) { _, newTranscript in
             messages = TranscriptChatMessage.messages(from: newTranscript)
+            playbackNotice = nil
         }
         }
     }
+
+    private func play(_ message: TranscriptChatMessage) {
+        playbackNotice = onPlay(message, messages).map { (messageID: message.id, text: $0) }
+    }
+
     private var highlightedMessageID: Int? {
         guard let range = highlightedRange else { return nil }
         return MeetingChatDocumentTarget.transcriptMessageID(in: transcript, range: range)
@@ -2563,6 +2669,12 @@ private struct MeetingTranscriptView: View {
 
 struct TranscriptChatBubble: View {
     let message: TranscriptChatMessage
+    var looksPlayable = false
+    var notice: String? = nil
+    var onPlay: (() -> Void)? = nil
+    @State private var isHovering = false
+
+    private var showsPlayable: Bool { looksPlayable && onPlay != nil }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: MuesliTheme.spacing8) {
@@ -2582,11 +2694,32 @@ struct TranscriptChatBubble: View {
                     .foregroundStyle(MuesliTheme.textPrimary)
                     .lineSpacing(5)
                     .textSelection(.enabled)
+                if let notice {
+                    Text(notice)
+                        .font(MuesliTheme.caption())
+                        .foregroundStyle(MuesliTheme.textSecondary)
+                }
             }
             .padding(.horizontal, MuesliTheme.spacing12)
             .padding(.vertical, 8)
-            .background(message.isUser ? MuesliTheme.accent.opacity(0.18) : MuesliTheme.surfacePrimary)
+            .background(bubbleColor)
             .clipShape(RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall))
+            .contentShape(Rectangle())
+            // Simultaneous, so the text stays selectable.
+            .simultaneousGesture(TapGesture().onEnded { onPlay?() })
+            .onContinuousHover { phase in
+                guard showsPlayable else { return }
+                switch phase {
+                case .active:
+                    isHovering = true
+                    NSCursor.pointingHand.set()
+                case .ended:
+                    isHovering = false
+                    NSCursor.arrow.set()
+                }
+            }
+            .help(showsPlayable ? "Play from here" : "")
+            .accessibilityAction(named: "Play from here") { onPlay?() }
             .overlay(
                 RoundedRectangle(cornerRadius: MuesliTheme.cornerSmall)
                     .strokeBorder(message.isUser ? MuesliTheme.accent.opacity(0.25) : MuesliTheme.surfaceBorder, lineWidth: 1)
@@ -2598,6 +2731,11 @@ struct TranscriptChatBubble: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: message.isUser ? .trailing : .leading)
+    }
+
+    private var bubbleColor: Color {
+        if message.isUser { return MuesliTheme.accent.opacity(isHovering ? 0.28 : 0.18) }
+        return isHovering ? MuesliTheme.backgroundHover : MuesliTheme.surfacePrimary
     }
 
     private var metadata: String? {

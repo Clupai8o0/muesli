@@ -320,11 +320,13 @@ struct MeetingRecordingPlayerView: View {
     private let recordingPath: String?
     private let dictationID: Int64?
     private let controller: MuesliController?
+    @Binding private var playbackRequest: MeetingPlaybackRequest?
     @State private var playbackFile: DictationRecordingFile?
     @State private var preparingPlayback = false
 
-    init(recordingPath: String) {
+    init(recordingPath: String, playbackRequest: Binding<MeetingPlaybackRequest?> = .constant(nil)) {
         self.recordingPath = recordingPath
+        _playbackRequest = playbackRequest
         dictationID = nil
         controller = nil
     }
@@ -333,6 +335,7 @@ struct MeetingRecordingPlayerView: View {
         self.dictationID = dictationID
         self.controller = controller
         recordingPath = nil
+        _playbackRequest = .constant(nil)
         _waveform = State(initialValue: (preview ?? controller.cachedDictationWaveform(id: dictationID)).flatMap(RecordingWaveformData.decodeCacheData))
     }
 
@@ -404,6 +407,7 @@ struct MeetingRecordingPlayerView: View {
         .task(id: recordingPath) {
             await loadRecording()
         }
+        .onChange(of: playbackRequest) { _, _ in applyPlaybackRequest() }
         .task(id: preparingPlayback) {
             guard preparingPlayback, let controller, let dictationID else { return }
             defer { if !Task.isCancelled { preparingPlayback = false } }
@@ -480,9 +484,24 @@ struct MeetingRecordingPlayerView: View {
             loadedPlayer.prepareToPlay()
             waveform = loadedWaveform
             player = loadedPlayer
+            applyPlaybackRequest()
         } catch {
-            if !Task.isCancelled { loadFailed = true }
+            if !Task.isCancelled {
+                loadFailed = true
+                playbackRequest = nil
+            }
         }
+    }
+
+    /// Seeks to a clicked transcript passage. Before the file has loaded the
+    /// request stays pending and `loadRecording` applies it.
+    private func applyPlaybackRequest() {
+        guard let player, case .audio(let offset)? = playbackRequest?.destination else { return }
+        playbackRequest = nil
+        player.currentTime = min(max(offset, 0), max(player.duration - 0.1, 0))
+        currentTime = player.currentTime
+        if !player.isPlaying { player.play() }
+        isPlaying = true
     }
 
     private func togglePlayback() {
