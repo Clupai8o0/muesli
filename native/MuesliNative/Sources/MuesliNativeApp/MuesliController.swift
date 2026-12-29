@@ -14366,18 +14366,21 @@ public final class MuesliController: NSObject {
     /// user did not cancel this transcription. On `.failed` the caller must keep
     /// the original WAV.
     private func keepUserCancelledTranscription(id: UUID, wavURL: URL, startedAt: Date, duration: TimeInterval,
-                                                modelName: String, privacy: ContentPrivacy.Session?) async -> CancelledRecordingOutcome? {
+                                                modelName: String, privacy: ContentPrivacy.Session?,
+                                                partialTranscript: String? = nil) async -> CancelledRecordingOutcome? {
         guard userCancelledTranscriptionIDs.remove(id) != nil else { return nil }
         // Callers pass only non-test takes; test mode may have begun since the cancel.
         guard DictationCancelRecoveryPolicy.shouldKeep(recordedSeconds: duration, isTestMode: false) else {
             return .nothingToKeep
         }
         return await saveCancelledRecording(copyOf: wavURL, startedAt: startedAt, duration: duration,
-                                            modelName: modelName, privacy: privacy)
+                                            modelName: modelName, privacy: privacy,
+                                            partialTranscript: partialTranscript)
     }
 
     private func saveCancelledRecording(copyOf wavURL: URL, startedAt: Date, duration: TimeInterval,
-                                        modelName: String, privacy: ContentPrivacy.Session?) async -> CancelledRecordingOutcome {
+                                        modelName: String, privacy: ContentPrivacy.Session?,
+                                        partialTranscript: String? = nil) async -> CancelledRecordingOutcome {
         guard ContentPrivacy.shared.permits(privacy) else { return .nothingToKeep }
         cancelRecoveryWritesInFlight += 1
         defer { cancelRecoveryWritesInFlight -= 1 }
@@ -14389,7 +14392,8 @@ public final class MuesliController: NSObject {
                 try ContentPrivacy.shared.beginWrite(privacy)
                 defer { ContentPrivacy.shared.endWrite() }
                 return try store.save(wavURL: wavURL, startedAt: startedAt, durationSeconds: duration,
-                                      modelName: modelName, failureMessage: DictationCancelRecoveryPolicy.failureMessage)
+                                      modelName: modelName, failureMessage: DictationCancelRecoveryPolicy.failureMessage,
+                                      partialTranscript: partialTranscript)
             }.value
         } catch ContentPrivacy.Failure.ephemeralContent {
             return .nothingToKeep
@@ -15338,12 +15342,14 @@ public final class MuesliController: NSObject {
             } catch {
                 // IncompleteStream can contain provisional dictation text.
                 fputs("[muesli-native] transcription failed: \(String(describing: type(of: error)))\n", stderr)
+                let cancelledPartialText = (error as? BufferedDictationFinalizer.IncompleteStream)?.partialText
                 if !isTestMode, let outcome = await self.keepUserCancelledTranscription(id: transcriptionTaskID,
                     wavURL: wavURL, startedAt: startedAt, duration: duration,
-                    modelName: transcriptionBackend.label, privacy: ContentPrivacy.session) {
+                    modelName: transcriptionBackend.label, privacy: ContentPrivacy.session,
+                    partialTranscript: cancelledPartialText) {
                     if outcome == .failed {
                         recordingCleanup.preserveOriginal = true
-                        await MainActor.run { self.presentUnsavedDictationRecovery(wavURL) }
+                        await MainActor.run { self.presentUnsavedDictationRecovery(wavURL, partialTranscript: cancelledPartialText) }
                     }
                     return
                 }
