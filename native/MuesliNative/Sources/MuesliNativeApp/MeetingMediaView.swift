@@ -7,8 +7,10 @@ struct MeetingMediaView: View {
     let controller: MuesliController
     let appState: AppState
     var showsStartControl = true
-    @State private var mode = "Screen"
+    @Binding var mode: String
+    @Binding var playbackRequest: MeetingPlaybackRequest?
     @State private var selectedID: String?
+    @State private var loadedClipID: String?
     @State private var player: AVPlayer?
     @State private var loadError: String?
 
@@ -70,17 +72,53 @@ struct MeetingMediaView: View {
                 if let player { MeetingVideoPlayerView(player: player).frame(minHeight: 220, idealHeight: 330, maxHeight: 400) }
                 if let loadError { Text(loadError).foregroundStyle(.secondary) }
             } else if let path = meeting.savedRecordingPath, FileManager.default.fileExists(atPath: path) {
-                MeetingRecordingPlayerView(recordingPath: path)
+                MeetingRecordingPlayerView(recordingPath: path, playbackRequest: $playbackRequest)
             }
         }
         .task(id: "\(mode)-\(hasSeparateAudio)-\(selected?.id ?? "none")") {
-            player?.pause(); player = nil; loadError = nil
+            player?.pause(); player = nil; loadedClipID = nil; loadError = nil
             guard mode == "Screen" || !hasSeparateAudio, let item = selected, let url = memory.mediaURL(item) else { return }
             guard FileManager.default.fileExists(atPath: url.path) else { loadError = "Screen recording unavailable"; return }
-            player = AVPlayer(url: url)
+            let loaded = AVPlayer(url: url)
+            player = loaded
+            loadedClipID = item.id
+            while loaded.currentItem?.status == .unknown {
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+            applyVideoRequest()
         }
-        .onDisappear { player?.pause(); player = nil }
+        .onChange(of: playbackRequest) { _, request in
+            switch request?.destination {
+            case .video(let clipID, _)?:
+                mode = "Screen"
+                selectedID = clipID
+                applyVideoRequest()
+            case .audio?:
+                mode = "Audio"
+            case nil:
+                break
+            }
+        }
+        .onDisappear { player?.pause(); player = nil; loadedClipID = nil }
         .onChange(of: clips.count) { _, count in if count > 0 && meeting.savedRecordingPath == nil { mode = "Screen" } }
+    }
+
+    /// Seeks to a clicked transcript passage once its clip is the loaded one.
+    /// Until then the request stays pending and the clip's load task applies it.
+    private func applyVideoRequest() {
+        guard case .video(let clipID, let offset)? = playbackRequest?.destination,
+              let player, loadedClipID == clipID else { return }
+        switch player.currentItem?.status {
+        case .readyToPlay?:
+            playbackRequest = nil
+            player.seek(to: CMTime(seconds: offset, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            player.play()
+        case .failed?:
+            playbackRequest = nil
+            loadError = "Screen recording unavailable"
+        default:
+            break
+        }
     }
 }
 
