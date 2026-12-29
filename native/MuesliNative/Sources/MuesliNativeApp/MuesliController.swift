@@ -982,6 +982,8 @@ public final class MuesliController: NSObject {
     private var isNemotron35Streaming = false
     private var nemotron35StreamingSessionID: UUID?
     private var previousStreamText = ""
+    /// Everything recognized so far, including a last word not yet typed.
+    private var latestStreamingTranscript = ""
     private var openWindowCount = 0
     private var capturedDictationContext: DictationContext?
     private var capturedDictationCorrectionTargetApp: DictationCorrectionTargetApp?
@@ -1669,6 +1671,12 @@ public final class MuesliController: NSObject {
         shutdownStep = "iCloud sync engine"
         await syncEngineCancellationTask?.value
         await dictationRecoveryTask?.value
+        // A take cancelled just before quitting may not have reached recovery yet.
+        // Bounded: a stalled microphone stop must not block termination.
+        for _ in 0..<40 where !pendingCancelledRecordings.isEmpty || cancelRecoveryWritesInFlight > 0
+            || !userCancelledTranscriptionIDs.isEmpty {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
         for save in pendingDictationAudioSaves.values { await save.value }
         nativeRecordingGate.invalidate()
         shutdownStep = "transcription coordinator"
@@ -13950,6 +13958,7 @@ public final class MuesliController: NSObject {
         isNemotron35Streaming = true
         nemotron35StreamingSessionID = id
         previousStreamText = ""
+        latestStreamingTranscript = ""
         dictationStartedAt = Date()
         return id
     }
@@ -13991,6 +14000,7 @@ public final class MuesliController: NSObject {
 
     private func receiveNemotronStreamingPartial(_ fullText: String, sessionID: UUID, isFinal: Bool = false) {
         guard isNemotron35Streaming, nemotron35StreamingSessionID == sessionID else { return }
+        latestStreamingTranscript = fullText
         guard currentDictationOutputMode == .paste, !buffersStreamingDictation else {
             previousStreamText = fullText
             return
@@ -14139,6 +14149,7 @@ public final class MuesliController: NSObject {
         _streamingDictationController = nil
         nemotron35StreamingSessionID = nil
         previousStreamText = ""
+        latestStreamingTranscript = ""
         dictationStartedAt = nil
         clearCapturedDictationSessionContext()
         dictationAudioSessionManager.endExternalSession(reason: "nemotron-start-failed")
@@ -14181,10 +14192,12 @@ public final class MuesliController: NSObject {
             return
         }
         let keptStreamingText = keepInterruptedStreamingText()
+        pendingDictationStopStartedAt = nil
         isNemotron35Streaming = false
         _streamingDictationController = nil
         nemotron35StreamingSessionID = nil
         previousStreamText = ""
+        latestStreamingTranscript = ""
         dictationStartedAt = nil
         clearCapturedDictationSessionContext()
         dictationAudioSessionManager.endExternalSession(reason: "nemotron-runtime-failed")
@@ -14240,6 +14253,7 @@ public final class MuesliController: NSObject {
             _streamingDictationController = nil
             nemotron35StreamingSessionID = nil
             previousStreamText = ""
+            latestStreamingTranscript = ""
         }
 
         dictationCaptureSessionID = nil
@@ -14274,18 +14288,27 @@ public final class MuesliController: NSObject {
     private func keepInterruptedStreamingText() -> Bool {
         guard isNemotron35Streaming, !isDictationTestMode,
               ContentPrivacy.shared.permits(dictationPrivacy) else { return false }
-        let text = TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(previousStreamText)
+        let text = TranscriptionEngineArtifactsFilter.cleanRecognitionArtifacts(latestStreamingTranscript)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return false }
         let startedAt = dictationStartedAt ?? pendingDictationStopStartedAt ?? Date()
         let backend = BackendOption.nemotron35Multilingual
-        return finishStandardDictationBookkeeping(
+        let saved = finishStandardDictationBookkeeping(
             text: text, duration: max(Date().timeIntervalSince(startedAt), 0), appContext: "",
             startedAt: startedAt, outputMode: currentDictationOutputMode, targetApp: nil,
             backend: backend.backend, bodhanMeasurement: nil,
             transcriptionModel: DictationModelIdentity(backend: backend.backend, model: backend.model, name: backend.label),
             finishAnalytics: false, privacySession: dictationPrivacy
         )
+        if !saved {
+            let alert = NSAlert()
+            alert.messageText = "Dictation could not be saved"
+            alert.informativeText = text
+            alert.addButton(withTitle: "OK")
+            presentAlert(alert, fallbackLogContext: "interrupted streaming dictation",
+                         includeInformativeTextInFallbackLog: false) { _ in }
+        }
+        return saved
     }
 
     /// The current take, when a cancel should keep it for recovery instead of
@@ -14426,6 +14449,7 @@ public final class MuesliController: NSObject {
                 isNemotron35Streaming = true
                 nemotron35StreamingSessionID = sessionID
                 previousStreamText = ""
+                latestStreamingTranscript = ""
                 dictationStartedAt = Date()
                 dictationCaptureSessionID = sessionID
                 if let exclusion { meetingDictationExclusions[sessionID] = exclusion }
@@ -14623,6 +14647,7 @@ public final class MuesliController: NSObject {
             _streamingDictationController = nil
             nemotron35StreamingSessionID = nil
             previousStreamText = ""
+            latestStreamingTranscript = ""
             indicator.setToggleDictation(false, config: config)
             dictationAudioSessionManager.endExternalSession(reason: "meeting-active")
         } else if let keptRecording {
@@ -14670,6 +14695,7 @@ public final class MuesliController: NSObject {
         _streamingDictationController = nil
         nemotron35StreamingSessionID = nil
         previousStreamText = ""
+        latestStreamingTranscript = ""
         pendingDictationStopStartedAt = nil
         let duration = max(Date().timeIntervalSince(startedAt), 0)
         let outputMode = currentDictationOutputMode
