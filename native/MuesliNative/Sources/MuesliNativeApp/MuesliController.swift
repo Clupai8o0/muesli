@@ -13644,7 +13644,8 @@ public final class MuesliController: NSObject {
         let parakeetLanguage = config.resolvedParakeetLanguage
         let bodhanLanguage = config.resolvedBodhanLanguage
         let bodhanOutputMode = config.resolvedBodhanOutputMode
-        guard let captureApplication = NSWorkspace.shared.frontmostApplication else { return }
+        guard let captureApplication = NSWorkspace.shared.frontmostApplication,
+              !snippetsPreventLiveUpdates(in: captureApplication.bundleIdentifier) else { return }
         let pendingAudio = BufferedDictationCaptureAudio()
         let family: AnalyticsValue
         if BackendOption.parakeetFamily.contains(backend) { family = .parakeet }
@@ -13922,8 +13923,8 @@ public final class MuesliController: NSObject {
         capturedDictationFormattingRules = isDictationTestMode ? []
             : DictationAppFormattingRule.activeRules(config.dictationAppFormattingRules)
         buffersStreamingDictation = currentDictationOutputMode == .paste
-            && DictationAppFormattingRule.shouldBufferStreaming(
-                bundleID: targetBundleID, rules: capturedDictationFormattingRules)
+            && (snippetsRequireBufferedStreaming || DictationAppFormattingRule.shouldBufferStreaming(
+                bundleID: targetBundleID, rules: capturedDictationFormattingRules))
     }
 
     private func receiveNemotronStreamingPartial(_ fullText: String, sessionID: UUID, isFinal: Bool = false) {
@@ -14567,8 +14568,9 @@ public final class MuesliController: NSObject {
         }
         #endif
         PasteController.paste(text: text, appendDictationSentenceSpace: true,
-            prepareTextForTarget: { text, app in
-                DictationAppFormattingRule.apply(text, bundleID: app?.bundleIdentifier, rules: formattingRules)
+            prepareTextForTarget: { [weak self] text, app in
+                let formatted = DictationAppFormattingRule.apply(text, bundleID: app?.bundleIdentifier, rules: formattingRules)
+                return self?.expandSnippets(formatted) ?? formatted
             }, onTextPrepared: { preparedText = $0 }, pasteboard: pasteboard,
             shortcut: config.pasteShortcut,
             targetApplicationProvider: targetProvider, simulatePasteAction: simulatePaste,
@@ -14595,7 +14597,7 @@ public final class MuesliController: NSObject {
             }, onClipboardSettled: { [weak self] in
                 guard let self else { return }
                 let didPersist = self.finishStandardDictationBookkeeping(
-                    text: didDispatchPaste ? preparedText : text, duration: duration,
+                    text: didDispatchPaste ? preparedText : self.expandSnippets(text), duration: duration,
                     appContext: appContext, startedAt: startedAt, outputMode: .paste,
                     targetApp: completionTargetApp, backend: backend,
                     bodhanMeasurement: bodhanMeasurement, transcriptionModel: transcriptionModel, finishAnalytics: false, privacySession: privacy, recording: recording)
@@ -14962,9 +14964,10 @@ public final class MuesliController: NSObject {
                     return
                 }
                 let liveDelivered: Bool?
+                let liveText = liveContext == nil ? text : self.expandSnippets(text)
                 if let liveContext {
                     liveDelivered = try await BufferedDictationFinalizer.deliver(
-                        text: text,
+                        text: liveText,
                         target: liveContext.target,
                         isCurrent: { self.isCurrentDictationTranscription(id: transcriptionTaskID) },
                         correctionMonitoringEnabled: { self.config.enableDictionaryCorrectionPrompts && ContentPrivacy.shared.permits(ContentPrivacy.session) },
@@ -15000,7 +15003,7 @@ public final class MuesliController: NSObject {
                         // partially mutated the field. Preserve the final in history.
                         self.releaseStandardDictationState()
                         let saved = self.finishStandardDictationBookkeeping(
-                            text: text, duration: duration, appContext: storageContext,
+                            text: liveText, duration: duration, appContext: storageContext,
                             startedAt: startedAt, outputMode: outputMode,
                             targetApp: startingTargetApp, backend: completionBackend,
                             bodhanMeasurement: bodhanMeasurement, transcriptionModel: completionModel, recording: recording
@@ -15018,7 +15021,7 @@ public final class MuesliController: NSObject {
                             // either the destination field or the clipboard.
                             let alert = NSAlert()
                             alert.messageText = "Dictation could not be inserted or saved"
-                            alert.informativeText = text
+                            alert.informativeText = liveText
                             alert.addButton(withTitle: "OK")
                             self.presentAlert(alert, fallbackLogContext: "buffered dictation recovery",
                                               includeInformativeTextInFallbackLog: false) { _ in }

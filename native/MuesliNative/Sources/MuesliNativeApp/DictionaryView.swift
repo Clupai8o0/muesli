@@ -29,6 +29,7 @@ struct DictionaryView: View {
                     suggestionList
                 }
                 wordList
+                SnippetsSection(appState: appState, controller: controller)
             }
             .padding(.horizontal, MuesliTheme.spacing32)
             .padding(.top, MuesliTheme.pageTop)
@@ -686,7 +687,7 @@ private struct ThresholdSlider: View {
     }
 }
 
-private struct DictionaryIconButton: View {
+struct DictionaryIconButton: View {
     let systemName: String
     let label: String
     let tint: Color
