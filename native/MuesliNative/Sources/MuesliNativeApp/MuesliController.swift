@@ -5031,7 +5031,7 @@ public final class MuesliController: NSObject {
             )
 
             // Show "starts in X min" notification now
-            handleUpcomingMeeting(upcomingEvent)
+            handleUpcomingMeeting(upcomingEvent, notificationKey: key)
 
             // Schedule a second "Meeting starting now" notification at event start time for pre-start prompts.
             let delay = event.startDate.timeIntervalSinceNow
@@ -15600,7 +15600,7 @@ public final class MuesliController: NSObject {
         }
     }
 
-    private func handleUpcomingMeeting(_ event: UpcomingMeetingEvent) {
+    private func handleUpcomingMeeting(_ event: UpcomingMeetingEvent, notificationKey: String) {
         // Look up end date and meeting URL from unified calendar events
         let calendarEvent = appState.upcomingCalendarEvents
             .first(where: { $0.id == event.id && $0.startDate == event.startDate })
@@ -15636,6 +15636,7 @@ public final class MuesliController: NSObject {
             onStartRecording: { [weak self] in
                 guard let self else { return }
                 self.isShowingCalendarNotification = false
+                self.meetingStartingNowTimers.removeValue(forKey: notificationKey)?.invalidate()
                 self.recordOnly(
                     title: title,
                     meetingURL: meetingURL,
@@ -15647,6 +15648,7 @@ public final class MuesliController: NSObject {
             onJoinAndRecord: meetingURL != nil ? { [weak self] in
                 guard let self else { return }
                 self.isShowingCalendarNotification = false
+                self.meetingStartingNowTimers.removeValue(forKey: notificationKey)?.invalidate()
                 self.joinAndRecord(
                     title: title,
                     meetingURL: meetingURL!,
@@ -15658,11 +15660,13 @@ public final class MuesliController: NSObject {
             onJoinOnly: meetingURL != nil ? { [weak self] in
                 guard let self else { return }
                 self.isShowingCalendarNotification = false
+                self.meetingStartingNowTimers.removeValue(forKey: notificationKey)?.invalidate()
                 self.joinOnly(meetingURL: meetingURL!, endDate: calendarEndDate)
             } : nil,
             onDismiss: { [weak self] in
                 guard let self else { return }
                 self.isShowingCalendarNotification = false
+                self.meetingStartingNowTimers.removeValue(forKey: notificationKey)?.invalidate()
                 let remaining = calendarEndDate.map { max($0.timeIntervalSinceNow, 120) } ?? 120
                 self.meetingMonitor.suppress(for: remaining)
                 self.meetingMonitor.refreshState()
