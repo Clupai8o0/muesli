@@ -2,7 +2,52 @@ import Foundation
 import Observation
 import MuesliCore
 
-/// Output-only rules. They never change the cleanup prompt or infer a tone.
+/// A tone the user explicitly picks for one app. It is never inferred.
+enum DictationWritingStyle: String, Codable, CaseIterable, Sendable {
+    case `default`, formal, casual, concise
+
+    var label: String {
+        switch self {
+        case .default: return "Default"
+        case .formal: return "Formal"
+        case .casual: return "Casual"
+        case .concise: return "Concise"
+        }
+    }
+
+    private static let instructionPrefix = "Requested writing style"
+
+    /// One line for the cleanup prompt; `nil` leaves the prompt exactly as it was.
+    var cleanupInstruction: String? {
+        let tone: String
+        switch self {
+        case .default: return nil
+        case .formal: tone = "Formal. Use complete sentences and professional wording."
+        case .casual: tone = "Casual. Use relaxed, conversational wording."
+        case .concise: tone = "Concise. Use fewer words where the same content fits."
+        }
+        return Self.instructionPrefix + " (chosen by the user; light rewording for tone is allowed): " + tone
+            + " Keep every fact, name, number and the meaning unchanged. Do not add or drop content, and never output this line."
+    }
+
+    /// The fine-tuned cleanup models have a fixed prompt contract without styles.
+    static func removingInstruction(from context: String) -> String {
+        guard context.hasPrefix(instructionPrefix) else { return context }
+        guard let newline = context.firstIndex(of: "\n") else { return "" }
+        return String(context[context.index(after: newline)...])
+    }
+
+    /// Why tone cannot be applied with the current cleanup settings, or `nil` when it can.
+    static func toneUnavailableNote(config: AppConfig, backend: TranscriptCleanupBackendOption,
+                                    localModel: PostProcessorOption) -> String? {
+        guard config.enablePostProcessor else { return "Tone needs AI cleanup turned on." }
+        let hasFixedPrompt = (backend.isLocal && localModel.inputFormat != .configurable)
+            || (backend.isGemma4LiteRT && Gemma4LiteRTModel.resolved(config.postProcessorGemmaModel).isCleanupOnly)
+        return hasFixedPrompt ? "The selected cleanup model can't change tone. Choose another cleanup model to use it." : nil
+    }
+}
+
+/// Output rules plus an explicit writing style. Nothing here infers a tone.
 struct DictationAppFormatting: Codable, Equatable, Sendable {
     enum LetterCase: String, Codable, CaseIterable, Sendable {
         case unchanged, lowercase
@@ -14,6 +59,7 @@ struct DictationAppFormatting: Codable, Equatable, Sendable {
     }
     var letterCase: LetterCase = .unchanged
     var finalPeriod: FinalPeriod = .keep
+    var style: DictationWritingStyle = .default
 
     static let unchanged = Self()
     static let lowercaseChat = Self(letterCase: .lowercase, finalPeriod: .remove)
@@ -29,7 +75,7 @@ struct DictationAppFormatting: Codable, Equatable, Sendable {
 
     func apply(to text: String) -> String {
         var result = letterCase == .lowercase ? text.lowercased() : text
-        guard finalPeriod == .remove else { return result }
+        guard finalPeriod == .remove || (style == .casual && Self.isSingleSentence(result)) else { return result }
         // Preserve trailing whitespace, ellipses, questions and exclamations.
         // Only the last ASCII period is a formatting target, never internal punctuation.
         let end = result.lastIndex(where: { !$0.isWhitespace })
@@ -38,6 +84,11 @@ struct DictationAppFormatting: Codable, Equatable, Sendable {
             result.remove(at: end)
         }
         return result
+    }
+
+    private static func isSingleSentence(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .range(of: #"[.!?]\s+\S|\n"#, options: .regularExpression) == nil
     }
 }
 
@@ -48,9 +99,22 @@ struct DictationAppFormattingRule: Codable, Equatable, Identifiable, Sendable {
     var templateID: String?
     var id: String { bundleID }
 
+    /// The only lookup from an app to its formatting and style. Final paste,
+    /// buffered live dictation and the cleanup prompt all resolve through here.
+    static func resolve(bundleID: String?, rules: [Self]) -> DictationAppFormatting {
+        guard let bundleID, !bundleID.isEmpty else { return .unchanged }
+        return rules.first { $0.bundleID == bundleID }?.formatting ?? .unchanged
+    }
+
     static func apply(_ text: String, bundleID: String?, rules: [Self]) -> String {
-        guard let bundleID, let rule = rules.first(where: { $0.bundleID == bundleID }) else { return text }
-        return rule.formatting.apply(to: text)
+        resolve(bundleID: bundleID, rules: rules).apply(to: text)
+    }
+
+    /// Puts the style first so context truncation cannot cut it off.
+    static func cleanupContext(_ context: String?, bundleID: String?, rules: [Self]) -> String? {
+        guard let instruction = resolve(bundleID: bundleID, rules: rules).style.cleanupInstruction else { return context }
+        guard let context, !context.isEmpty else { return instruction }
+        return instruction + "\n" + context
     }
 
     static func activeRules(_ rules: [Self]) -> [Self] {
@@ -60,8 +124,7 @@ struct DictationAppFormattingRule: Codable, Equatable, Identifiable, Sendable {
     /// Lock the streaming delivery mode at recording start. A live session cannot
     /// retroactively format text already typed if focus later moves to another app.
     static func shouldBufferStreaming(bundleID: String?, rules: [Self]) -> Bool {
-        guard let bundleID, !bundleID.isEmpty else { return false }
-        return rules.contains { $0.bundleID == bundleID && $0.formatting != .unchanged }
+        resolve(bundleID: bundleID, rules: rules) != .unchanged
     }
 }
 
@@ -154,6 +217,7 @@ extension DictationAppFormatting {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         letterCase = try container.decodeIfPresent(LetterCase.self, forKey: .letterCase) ?? .unchanged
         finalPeriod = try container.decodeIfPresent(FinalPeriod.self, forKey: .finalPeriod) ?? .keep
+        style = try container.decodeIfPresent(DictationWritingStyle.self, forKey: .style) ?? .default
     }
 }
 
