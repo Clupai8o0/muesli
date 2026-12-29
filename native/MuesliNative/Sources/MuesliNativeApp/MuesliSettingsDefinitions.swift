@@ -281,6 +281,13 @@ extension MuesliController {
                     guard let option = DictationAppFormatting.FinalPeriod(rawValue: value) else { return }
                     self.updateDictationFormatting(bundleID: bundleID) { $0.finalPeriod = option }
                 }
+            add("dictation_format_style_" + bundleID, "Writing style in " + rule.appName,
+                DictationWritingStyle.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
+                read: { $0.dictationAppFormattingRules.first { $0.bundleID == bundleID }?.formatting.style.rawValue ?? "default" },
+                discovery: discovery, unavailable: unavailable) { value in
+                    guard let option = DictationWritingStyle(rawValue: value) else { return }
+                    self.updateDictationFormatting(bundleID: bundleID) { $0.style = option }
+                }
         }
 
         add("time_turner_enabled", "Time Turner", [.init(id: "on", label: "On"), .init(id: "off", label: "Off")],

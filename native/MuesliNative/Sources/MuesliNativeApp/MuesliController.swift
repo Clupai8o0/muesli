@@ -14458,13 +14458,21 @@ public final class MuesliController: NSObject {
         if outputMode == .paste, buffersStreamingDictation, !cleaned.isEmpty {
             // This completion function is exclusive to the Nemotron 3.5 controller.
             // Pass its identity explicitly to the shared, backend-agnostic paste path.
-            completeDictationPaste(text: cleaned, duration: duration,
-                appContext: capturedDictationCorrectionTargetApp?.appContext ?? "", startedAt: startedAt,
-                formattingRules: capturedDictationFormattingRules,
-                backend: BackendOption.nemotron35Multilingual.backend, bodhanMeasurement: nil,
-                transcriptionModel: DictationModelIdentity(backend: BackendOption.nemotron35Multilingual.backend,
-                    model: BackendOption.nemotron35Multilingual.model, name: BackendOption.nemotron35Multilingual.label),
-                latencyTrace: currentDictationLatencyTrace, recording: recording, recoveredAfterFailure: recoveredAfterFailure)
+            let appContext = capturedDictationCorrectionTargetApp?.appContext ?? ""
+            let formattingRules = capturedDictationFormattingRules
+            let latencyTrace = currentDictationLatencyTrace
+            let deliver: @MainActor (String) -> Void = { text in
+                self.completeDictationPaste(text: text, duration: duration,
+                    appContext: appContext, startedAt: startedAt,
+                    formattingRules: formattingRules,
+                    backend: BackendOption.nemotron35Multilingual.backend, bodhanMeasurement: nil,
+                    transcriptionModel: DictationModelIdentity(backend: BackendOption.nemotron35Multilingual.backend,
+                        model: BackendOption.nemotron35Multilingual.model, name: BackendOption.nemotron35Multilingual.label),
+                    latencyTrace: latencyTrace, recording: recording, recoveredAfterFailure: recoveredAfterFailure)
+            }
+            if recoveredAfterFailure || !styleBufferedDictation(cleaned, rules: formattingRules, deliver: deliver) {
+                deliver(cleaned)
+            }
             return
         }
 
@@ -14491,6 +14499,42 @@ public final class MuesliController: NSObject {
         if hadStreamingInsertion { indicator.showDictationCompletion() }
         finishDictationLatencyTrace("nemotron_stop")
         syncDictationRecorderWarmup(intent: .idlePrewarm(.backendRecovery))
+    }
+
+    /// Cleanup context for the app about to receive text, with its style first.
+    private func dictationCleanupContext(rules: [DictationAppFormattingRule]) -> String? {
+        DictationAppFormattingRule.cleanupContext(
+            capturedDictationContext.map { DictationContextCapture.formatForPrompt($0) },
+            bundleID: (currentDictationTargetApp() ?? capturedDictationCorrectionTargetApp)?.bundleID, rules: rules)
+    }
+
+    /// Streaming skips cleanup, so an explicit style runs it once before the
+    /// buffered paste. Returns false when there is no style or no model for it.
+    private func styleBufferedDictation(_ text: String, rules: [DictationAppFormattingRule],
+                                        deliver: @escaping @MainActor (String) -> Void) -> Bool {
+        let backend = BackendOption.nemotron35Multilingual
+        let ppOption = runtimePostProcessorOption()
+        let target = currentDictationTargetApp() ?? capturedDictationCorrectionTargetApp
+        guard DictationAppFormattingRule.resolve(bundleID: target?.bundleID, rules: rules).style != .default,
+              DictationWritingStyle.toneUnavailableNote(config: config, backend: selectedPostProcessorBackend,
+                  localModel: ppOption ?? PostProcessorOption.defaultOption) == nil,
+              canRunTranscriptCleanup(option: ppOption, for: backend) else { return false }
+        let context = dictationCleanupContext(rules: rules)
+        let id = UUID()
+        // Registered like a normal transcription so Cancel stops it before the paste.
+        let task = privateContentTask(session: dictationPrivacy) { [weak self] in
+            guard let self else { return }
+            defer { self.clearInFlightDictationTranscription(id: id) }
+            await self.configureTranscriptCleanupForRuntime(option: ppOption)
+            let result = await self.transcriptionCoordinator.finalizeDictationTranscript(
+                SpeechTranscriptionResult(text: text, segments: []), backend: backend,
+                enablePostProcessor: true, appContext: context)
+            guard !Task.isCancelled, self.isCurrentDictationTranscription(id: id) else { return }
+            let styled = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            deliver(styled.isEmpty ? text : styled)
+        }
+        dictationTranscriptionTask = (id, task)
+        return true
     }
 
     private func recoverEmptyStreamingRecording(_ recording: DictationRecordingFile, startedAt: Date, duration: TimeInterval) {
@@ -14787,8 +14831,8 @@ public final class MuesliController: NSObject {
         let whisperTranscriptionLanguage = liveContext?.whisperLanguage ?? config.resolvedWhisperLanguage
         let parakeetTranscriptionLanguage = liveContext?.parakeetLanguage ?? config.resolvedParakeetLanguage
         let capturedContext = capturedDictationContext
-        let promptContext = capturedContext.map { DictationContextCapture.formatForPrompt($0) }
         let formattingRules = capturedDictationFormattingRules
+        let promptContext = dictationCleanupContext(rules: outputMode == .paste ? formattingRules : [])
         let startingTargetApp = capturedDictationCorrectionTargetApp
         let storageContext = capturedContext.map { DictationContextCapture.formatForStorage($0) }
             ?? startingTargetApp?.appContext

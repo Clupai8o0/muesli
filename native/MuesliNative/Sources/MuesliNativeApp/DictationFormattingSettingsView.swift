@@ -49,6 +49,12 @@ struct DictationFormattingSettingsView: View {
                                     description: "Lowercase includes names, acronyms and links.")
                                 control("Final period", id: "dictation_format_period_" + rule.bundleID,
                                     description: "Removing the final period keeps other punctuation.")
+                                control("Writing style", id: "dictation_format_style_" + rule.bundleID,
+                                    description: "Casual also drops the final period on a single sentence.")
+                                if let note = DictationWritingStyle.toneUnavailableNote(config: appState.config,
+                                    backend: appState.selectedPostProcessorBackend, localModel: appState.activePostProcessor) {
+                                    SettingsNote(note)
+                                }
                                 Button("Save as Template…") { templateToSave = rule }
                                     .disabled(rule.formatting == .unchanged)
                             }
@@ -72,7 +78,6 @@ struct DictationFormattingSettingsView: View {
                             .foregroundStyle(MuesliTheme.textSecondary)
                     }
                 }
-                Divider()
             }
 
             if !suggestions.isEmpty {
@@ -147,7 +152,7 @@ struct DictationFormattingSettingsView: View {
                 }
             }
 
-            Text("Formatting changes capitalization and punctuation, not wording or tone. Browser rules apply to every website.")
+            Text("Capitalization and punctuation rules never change wording. A writing style can adjust tone when AI cleanup is on. Browser rules apply to every website.")
                 .font(MuesliTheme.font(.caption)).foregroundStyle(MuesliTheme.textSecondary)
             if !DictationAppFormattingRule.activeRules(appState.config.dictationAppFormattingRules).isEmpty {
                 Text("Starting dictation in a formatted app delays insertion until you stop, using the receiving app’s rule. Sessions started elsewhere stay live and keep their original formatting, even if you switch apps.")
@@ -191,7 +196,10 @@ struct DictationFormattingSettingsView: View {
     }
 
     private func templateDescription(_ formatting: DictationAppFormatting) -> String {
-        switch formatting.preset {
+        if formatting.style != .default {
+            return formatting.style.label + " writing style, with this app's capitalization and punctuation rules."
+        }
+        return switch formatting.preset {
         case "unchanged": "Keep the original formatting. Apps using Original do not need a saved rule."
         case "lowercase_chat": "Lowercase messages with no final period. Keeps questions, exclamations and ellipses."
         case "no_final_period": "Keep capitalization and drop the final period for a lighter chat style."

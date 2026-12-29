@@ -29,6 +29,7 @@ enum MuesliCleanupV2Prompt {
         let labels = ["App:", "Document context:", "Selected text:", "OCR screen text:"]
         var kept: [String] = []
         var skipping = false
+        let appContext = DictationWritingStyle.removingInstruction(from: appContext)
         for line in appContext.components(separatedBy: "\n") {
             if let label = labels.first(where: { line.hasPrefix($0) }) {
                 skipping = label == "Selected text:"
