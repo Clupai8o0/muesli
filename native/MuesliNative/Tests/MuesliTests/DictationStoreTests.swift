@@ -2063,6 +2063,33 @@ struct DictationStoreTests {
         #expect(try store.liveTranscriptCheckpointText(meetingID: id) == nil)
     }
 
+    @Test("resumed meeting completion without new audio keeps the retained recording")
+    func resumedMeetingCompletionKeepsPriorRecording() throws {
+        let store = try makeStore()
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let id = try store.insertMeeting(
+            title: "Original Meeting", calendarEventID: nil,
+            startTime: start, endTime: start.addingTimeInterval(120),
+            rawTranscript: "Original transcript", formattedNotes: "Original notes",
+            micAudioPath: nil, systemAudioPath: nil,
+            savedRecordingPath: "/saved/original.wav"
+        )
+        _ = try store.prepareMeetingForResume(id: id)
+
+        try store.completeLiveMeeting(
+            id: id, title: "Original Meeting", calendarEventID: nil,
+            startTime: start, endTime: start.addingTimeInterval(150),
+            rawTranscript: "Original transcript", formattedNotes: "Original notes",
+            micAudioPath: nil, systemAudioPath: nil,
+            savedRecordingPath: nil
+        )
+
+        let reopened = DictationStore(databaseURL: store.resolvedDatabaseURL)
+        let meeting = try #require(try reopened.meeting(id: id))
+        #expect(meeting.status == .completed)
+        #expect(meeting.savedRecordingPath == "/saved/original.wav")
+    }
+
     @Test("resumed meeting crash recovery preserves prior transcript and appends checkpoints")
     func resumedMeetingCrashRecoveryPreservesPriorTranscriptAndAppendsCheckpoints() throws {
         let store = try makeStore()

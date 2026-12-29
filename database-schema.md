@@ -352,6 +352,33 @@ meeting, or iPhone meeting record.
 - Sync/tombstone bookkeeping: `updated_at`, `deleted_at`, `cloud_*`,
   `last_synced_at`, `sync_dirty`
 
+Completion without a new retained recording preserves `saved_recording_path`.
+Resumed audio is concatenated into a new playable file using bounded PCM decoding;
+the earlier file is deleted only after attachment and retention approval, when no
+other meeting row or outstanding recovery reference, including another database's
+reference, uses it. Only this database's references may be rewritten or removed. The continuation is
+saved and referenced before final ASR; concatenation runs after final transcript
+checkpoints and preserves that file until the combined reference and attachment succeed.
+Combined sidecars carry `supersededRecordingPath` for that durable continuation,
+so recovery can finish an interrupted attachment before replaying standalone clips.
+Missing or unreadable earlier clips are excluded from
+concatenation and never recorded as consumed by the unchanged continuation.
+If concatenation fails, the earlier path stays attached and the
+separately saved continuation gets its own recovery reference and is reported on
+relaunch. A deferred retention decision attaches the continuation until answered. Local
+`.recovery.json` references optionally carry `previousRecordingPath` so declining
+a deferred retention prompt restores the earlier clip, including after relaunch;
+`isSeparateContinuation` prevents cleanup from treating separate audio as a combined
+replacement. Keeping a separate continuation restores the earlier attachment.
+`separateContinuationReported` records its one-time recovery notice; the sidecar
+remains to link the continuation for meeting deletion. Older references decode
+with these fields absent. These paths remain local-only.
+If resumed Stop fails before combining, the earlier playable recording is restored
+immediately and the continuation keeps its recovery reference.
+
+Final-chunk checkpoint failures propagate to Stop, which preserves the chunk audio
+through optional processing and failed completion writes until the final transcript
+is persisted. Resume-result merging preserves ownership of those temporary files.
 
 New locally created meetings use `notes_layout_version = 1`: `manual_notes`
 is the editable user document (including inline image references), and

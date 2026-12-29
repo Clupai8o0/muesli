@@ -2,8 +2,10 @@ import AppKit
 import AVFoundation
 import AudioToolbox
 import Foundation
+import FluidAudio
 import MuesliCore
 import os
+import SQLite3
 import Testing
 import TelemetryDeck
 @testable import MuesliNativeApp
@@ -15,6 +17,311 @@ struct MeetingMicrophoneDeliveryTests {
         config.analyticsDisabled = true
         TelemetryDeck.initialize(config: config)
     }()
+
+    @Test("full system fallback only replaces chunks when it recovers usable text",
+          arguments: ["failure", "empty", "whitespace", "short", "success"])
+    @MainActor
+    func fullSystemFallbackPreservesChunks(outcome: String) async throws {
+        _ = NSApplication.shared
+        _ = Self.disabledTelemetry
+        let fullAudio = try WavWriter.writeTemporaryWAV(samples: [100, 200, 300, 400], directoryName: "meeting-fallback-tests")
+        defer { try? FileManager.default.removeItem(at: fullAudio) }
+        let existing = "Already transcribed Others with useful details."
+        let fallbackAttempted = OSAllocatedUnfairLock(initialState: false)
+        let coordinator = TranscriptionCoordinator()
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, url in
+            guard url == fullAudio else { return .init(text: existing, segments: []) }
+            fallbackAttempted.withLock { $0 = true }
+            if outcome == "failure" { throw NSError(domain: "test", code: 1) }
+            let text = outcome == "success" ? "Recovered system speech with all useful details." :
+                (outcome == "short" ? "Thank you." : (outcome == "whitespace" ? " \n " : ""))
+            return .init(text: text, segments: [])
+        })
+        var config = AppConfig()
+        config.enableLiveStreamingPartials = false
+        config.meetingSummaryBackend = MeetingSummaryBackendOption.customLLM.backend
+        config.customLLMURL = ""; config.customLLMModel = ""; config.meetingSummaryRetryCount = 0
+        let system = ContractSystemAudio()
+        system.recordingURL = fullAudio
+        let session = MeetingSession(title: "Fallback regression", calendarEventID: nil,
+            backend: .parakeetEnglish,
+            runtime: RuntimePaths(repoRoot: FileManager.default.temporaryDirectory, menuIcon: nil, appIcon: nil, bundlePath: nil),
+            config: config, templateSnapshot: .init(id: "test", name: "test", kind: .custom, prompt: ""),
+            transcriptionCoordinator: coordinator,
+            meetingMicRecorder: RouteAwareMeetingMicRecorder(systemDefaultRecorder:
+                StreamingMeetingMicRecorderAdapter(recorder: ContractProducer(useQueue: true), kind: .systemDefaultStreaming)),
+            systemAudioCapture: system, aec: MeetingNeuralAec(preloadedProcessor: ContractAecProcessor()))
+        session.testingForceFullSystemFallback = true
+        try await session.testingStartCapture()
+        system.onPCMSamples?([100, 200, 300, 400])
+        session.testingPipelineBarrier()
+        let result = try await session.stop()
+        if let retained = result.retainedRecordingURL { try? FileManager.default.removeItem(at: retained) }
+        #expect(fallbackAttempted.withLock { $0 })
+        if outcome == "success" {
+            #expect(result.rawTranscript.contains("Others: Recovered system speech with all useful details."))
+            #expect(!result.rawTranscript.contains(existing))
+        } else {
+            #expect(result.rawTranscript.contains("Others: \(existing)"))
+            #expect(!result.rawTranscript.contains("Thank you."))
+        }
+    }
+
+    @Test("retained audio is durably attached before final chunk transcription", arguments: [false, true])
+    @MainActor
+    func retainedAudioSurvivesFinalASRInterruption(streaming: Bool) async throws {
+        _ = NSApplication.shared
+        _ = Self.disabledTelemetry
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("test.db"))
+        try store.migrateIfNeeded()
+        let id = try store.createLiveMeeting(title: "Durable audio", calendarEventID: nil, startTime: Date())
+        let meeting = try #require(try store.meeting(id: id))
+        let runtime = RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil)
+        let controller = MuesliController(runtime: runtime, dictationStore: store,
+            configStore: makeTestConfigStore(supportDirectory: directory))
+        var config = Self.micDiarizationConfig
+        config.enableLiveStreamingPartials = streaming
+        config.meetingLiveCaptionBackend = MeetingLiveCaptionBackend.appleSpeech.rawValue
+        config.meetingSummaryBackend = MeetingSummaryBackendOption.customLLM.backend
+        config.customLLMURL = ""; config.customLLMModel = ""; config.meetingSummaryRetryCount = 0
+        let savedPath = OSAllocatedUnfairLock(initialState: Optional<String>.none)
+        let checked = OSAllocatedUnfairLock(initialState: false)
+        let checkDurableAudio: @Sendable () -> Void = {
+            let path = savedPath.withLock { $0 }
+            #expect(path != nil, "A kill during final ASR must leave a durable recording")
+            if let path {
+                #expect(FileManager.default.fileExists(atPath: path))
+                #expect(FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: URL(fileURLWithPath: path)).path))
+                #expect((try? DictationStore(databaseURL: directory.appendingPathComponent("test.db")).meeting(id: id))?.savedRecordingPath == path)
+            }
+            checked.withLock { $0 = true }
+        }
+        let coordinator = TranscriptionCoordinator()
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, _ in
+            checkDurableAudio()
+            return .init(text: "", segments: [])
+        })
+        let producer = ContractProducer(useQueue: true)
+        let session = MeetingSession(title: "Durable audio", calendarEventID: nil, backend: .parakeetEnglish,
+            runtime: runtime, config: config, templateSnapshot: .init(id: "test", name: "test", kind: .custom, prompt: ""),
+            transcriptionCoordinator: coordinator,
+            meetingMicRecorder: RouteAwareMeetingMicRecorder(systemDefaultRecorder:
+                StreamingMeetingMicRecorderAdapter(recorder: producer, kind: .systemDefaultStreaming)),
+            systemAudioCapture: ContractSystemAudio(), aec: MeetingNeuralAec(preloadedProcessor: ContractAecProcessor()))
+        if streaming {
+            let partial = MeetingStreamingPartialSession(engine: ExclusionPartialEngine(finalText: "Final words."), label: "You")
+            await partial.connect()
+            session.testingInstallMicPartial(partial)
+            session.onChunkTranscribed = { _, _ in checkDurableAudio() }
+        }
+        try await session.testingStartCapture()
+        try producer.emit([1, 2, 3, 4], at: 100)
+        try await MeetingCaptureLifecycle.onDriverQueue { producer.drainAcceptedAudio() }
+        session.testingPipelineBarrier()
+        let result = try await session.stop(onRecordingReady: { url, error in
+            #expect(error == nil)
+            guard let url else { Issue.record("Missing retained audio"); return }
+            let prepared = await MuesliController.prepareRecoverableMeetingRecording(MeetingRecordingSaveRequest(
+                tempURL: url, meetingTitle: "Durable audio", startedAt: Date(), supportDirectory: directory, fileFormat: .wav))
+            do {
+                let path = try #require(prepared.path)
+                try controller.preservePreparedMeetingRecordingReference(meeting: meeting, prepared: prepared,
+                    pendingRetentionDecision: false, previousRecordingPath: nil)
+                #expect(controller.attachEarlyMeetingRecording(id: id, path: path))
+                savedPath.withLock { $0 = path }
+            } catch { Issue.record(error) }
+        })
+        if let system = result.systemRecordingURL { try? FileManager.default.removeItem(at: system) }
+        #expect(checked.withLock { $0 })
+    }
+
+    @Test("Stop checkpoints both final chunks before deleting files or optional processing",
+          arguments: [false, true])
+    @MainActor
+    func finalChunksSurvivePostProcessingCrash(streaming: Bool) async throws {
+        _ = NSApplication.shared
+        _ = Self.disabledTelemetry
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let databaseURL = directory.appendingPathComponent("test.db")
+        let store = DictationStore(databaseURL: databaseURL)
+        try store.migrateIfNeeded()
+        var config = Self.micDiarizationConfig
+        config.enableLiveStreamingPartials = streaming
+        config.meetingLiveCaptionBackend = MeetingLiveCaptionBackend.appleSpeech.rawValue
+        config.meetingSummaryBackend = MeetingSummaryBackendOption.customLLM.backend
+        config.customLLMURL = ""; config.customLLMModel = ""; config.meetingSummaryRetryCount = 0
+        let runtime = RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil)
+        let configStore = makeTestConfigStore(supportDirectory: directory)
+        configStore.save(config)
+        let controller = MuesliController(runtime: runtime, dictationStore: store, configStore: configStore)
+        controller.testingIndicator.presentsWindows = false
+        let meetingID = try store.createLiveMeeting(title: "Stop regression", calendarEventID: nil, startTime: Date())
+        try store.updateMeetingStatus(id: meetingID, status: .processing)
+        let nextMeetingID = try store.createLiveMeeting(title: "New capture", calendarEventID: nil, startTime: Date())
+        controller.appState.liveMeetingTranscriptOwnerID = nextMeetingID
+        controller.appState.liveMeetingTranscript = "New meeting captions\n"
+        let coordinator = TranscriptionCoordinator()
+        let chunkURLs = OSAllocatedUnfairLock(initialState: [String: URL]())
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, url in
+            #expect(!streaming, "Finalized streaming tails must not invoke batch ASR")
+            let speaker = url.deletingLastPathComponent().lastPathComponent == "muesli-meeting-mic-chunks" ? "You" : "Others"
+            chunkURLs.withLock { $0[speaker] = url }
+            return .init(text: speaker == "You" ? "Final microphone words." : "Final system words.", segments: [])
+        })
+        let producer = ContractProducer(useQueue: true), system = ContractSystemAudio()
+        let session = MeetingSession(title: "Stop regression", calendarEventID: nil, backend: .parakeetEnglish,
+            runtime: runtime,
+            config: config, templateSnapshot: .init(id: "test", name: "test", kind: .custom, prompt: ""),
+            transcriptionCoordinator: coordinator,
+            meetingMicRecorder: RouteAwareMeetingMicRecorder(systemDefaultRecorder:
+                StreamingMeetingMicRecorderAdapter(recorder: producer, kind: .systemDefaultStreaming)),
+            systemAudioCapture: system, aec: MeetingNeuralAec(preloadedProcessor: ContractAecProcessor()))
+        if streaming {
+            let mic = MeetingStreamingPartialSession(engine: ExclusionPartialEngine(finalText: "Final microphone words."), label: "You")
+            let others = MeetingStreamingPartialSession(engine: ExclusionPartialEngine(finalText: "Final system words."), label: "Others")
+            await mic.connect(); await others.connect()
+            session.testingInstallMicPartial(mic)
+            session.testingInstallSystemPartial(others)
+        }
+        let checkpointed = OSAllocatedUnfairLock(initialState: [String]())
+        let checkpoint = controller.meetingTranscriptCheckpointHandler(session: session, meetingID: meetingID, generation: UUID())
+        session.onChunkTranscribed = { segments, speaker in
+            await Task.yield() // Persistence may hop to the main actor; Stop must await it.
+            if !streaming {
+                let url = chunkURLs.withLock { $0[speaker] }
+                #expect(url.map { FileManager.default.fileExists(atPath: $0.path) } == true)
+            }
+            try await checkpoint(segments, speaker)
+            checkpointed.withLock { $0.append(speaker) }
+        }
+        let recovered = OSAllocatedUnfairLock(initialState: false)
+        session.onProgress = { stage in
+            guard case .diarizingSpeakers = stage else { return }
+            #expect(checkpointed.withLock { $0.sorted() } == ["Others", "You"])
+            do {
+                // A new store exercises the same checkpoint recovery used at launch,
+                // before stop() can return a result for normal persistence.
+                let relaunchedStore = DictationStore(databaseURL: databaseURL)
+                #expect(try relaunchedStore.recoverLiveMeetingFromTranscriptCheckpoints(id: meetingID))
+                let meeting = try #require(try relaunchedStore.meeting(id: meetingID))
+                #expect(meeting.rawTranscript.contains("You: Final microphone words."))
+                #expect(meeting.rawTranscript.contains("Others: Final system words."))
+                recovered.withLock { $0 = true }
+            } catch { Issue.record(error) }
+        }
+        try await session.testingStartCapture()
+        system.onPCMSamples?([100, 100, 100, 100])
+        try producer.emit([1, 2, 3, 4], at: 100)
+        try await MeetingCaptureLifecycle.onDriverQueue { producer.drainAcceptedAudio() }
+        session.testingPipelineBarrier()
+        let result = try await session.stop(onFinalChunksCheckpointed: {
+            // Combining can decode/re-encode an hours-long prior clip. A kill
+            // at its first instruction must already leave both tails durable.
+            #expect(checkpointed.withLock { $0.sorted() } == ["Others", "You"])
+            let durableText = (try? store.liveTranscriptCheckpointText(meetingID: meetingID)) ?? ""
+            #expect(durableText.contains("Final microphone words."))
+            #expect(durableText.contains("Final system words."))
+        })
+        defer {
+            for url in [result.retainedRecordingURL, result.systemRecordingURL].compactMap({ $0 }) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        #expect(recovered.withLock { $0 })
+        #expect(checkpointed.withLock { $0.sorted() } == ["Others", "You"]) // Each tail is checkpointed once.
+        #expect(controller.appState.liveMeetingTranscriptOwnerID == nextMeetingID)
+        #expect(controller.appState.liveMeetingTranscript == "New meeting captions\n")
+        #expect(try store.liveTranscriptCheckpointText(meetingID: nextMeetingID) == nil)
+    }
+
+    @Test("failed final checkpoints keep chunk audio through optional processing without retention",
+          arguments: ["You", "Others"])
+    @MainActor
+    func failedFinalCheckpointKeepsChunkAudio(failedSpeaker: String) async throws {
+        _ = NSApplication.shared
+        _ = Self.disabledTelemetry
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DictationStore(databaseURL: directory.appendingPathComponent("test.db"))
+        try store.migrateIfNeeded()
+        let meetingID = try store.createLiveMeeting(title: "Checkpoint failure", calendarEventID: nil, startTime: Date())
+        try store.updateMeetingStatus(id: meetingID, status: .processing)
+        var db: OpaquePointer?
+        #expect(sqlite3_open(store.resolvedDatabaseURL.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = "CREATE TRIGGER fail_final_checkpoint BEFORE INSERT ON meeting_transcript_checkpoints WHEN NEW.speaker = '\(failedSpeaker)' BEGIN SELECT RAISE(FAIL, 'injected checkpoint failure'); END;"
+        #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        var config = Self.micDiarizationConfig
+        config.enableLiveStreamingPartials = false
+        config.meetingRecordingSavePolicy = .never
+        config.meetingSummaryBackend = MeetingSummaryBackendOption.customLLM.backend
+        config.customLLMURL = ""; config.customLLMModel = ""; config.meetingSummaryRetryCount = 0
+        let runtime = RuntimePaths(repoRoot: directory, menuIcon: nil, appIcon: nil, bundlePath: nil)
+        let configStore = makeTestConfigStore(supportDirectory: directory)
+        configStore.save(config)
+        let controller = MuesliController(runtime: runtime, dictationStore: store, configStore: configStore)
+        controller.testingIndicator.presentsWindows = false
+        let chunkURLs = OSAllocatedUnfairLock(initialState: [String: URL]())
+        defer {
+            for url in chunkURLs.withLock({ Array($0.values) }) { try? FileManager.default.removeItem(at: url) }
+        }
+        let coordinator = TranscriptionCoordinator()
+        await coordinator.testingInstallASR(prepare: { _ in }, infer: { _, url in
+            let speaker = url.deletingLastPathComponent().lastPathComponent == "muesli-meeting-mic-chunks" ? "You" : "Others"
+            chunkURLs.withLock { $0[speaker] = url }
+            return .init(text: speaker == "You" ? "Final microphone words." : "Final system words.", segments: [])
+        })
+        let producer = ContractProducer(useQueue: true), system = ContractSystemAudio()
+        let session = MeetingSession(title: "Checkpoint failure", calendarEventID: nil, backend: .parakeetEnglish,
+            runtime: runtime, config: config, templateSnapshot: .init(id: "test", name: "test", kind: .custom, prompt: ""),
+            transcriptionCoordinator: coordinator,
+            meetingMicRecorder: RouteAwareMeetingMicRecorder(systemDefaultRecorder:
+                StreamingMeetingMicRecorderAdapter(recorder: producer, kind: .systemDefaultStreaming)),
+            systemAudioCapture: system, aec: MeetingNeuralAec(preloadedProcessor: ContractAecProcessor()))
+        session.onChunkTranscribed = controller.meetingTranscriptCheckpointHandler(
+            session: session, meetingID: meetingID, generation: UUID())
+        let checked = OSAllocatedUnfairLock(initialState: false)
+        session.onProgress = { stage in
+            guard case .diarizingSpeakers = stage else { return }
+            let url = chunkURLs.withLock { $0[failedSpeaker] }
+            #expect(url.map { FileManager.default.fileExists(atPath: $0.path) } == true,
+                "A kill during diarization must leave audio for the rejected checkpoint")
+            checked.withLock { $0 = true }
+        }
+        try await session.testingStartCapture()
+        system.onPCMSamples?([100, 100, 100, 100])
+        try producer.emit([1, 2, 3, 4], at: 100)
+        try await MeetingCaptureLifecycle.onDriverQueue { producer.drainAcceptedAudio() }
+        session.testingPipelineBarrier()
+        let result = try await session.stop(onRecordingReady: { url, _ in
+            // testingStartCapture installs a writer; mirror the .never policy's discard.
+            if let url { try? FileManager.default.removeItem(at: url) }
+        })
+        #expect(checked.withLock { $0 })
+        #expect(result.rawTranscript.contains("Final microphone words."))
+        #expect(result.rawTranscript.contains("Final system words."))
+        let checkpoints = try store.liveTranscriptCheckpointText(meetingID: meetingID) ?? ""
+        #expect(!checkpoints.contains(failedSpeaker == "You" ? "Final microphone words." : "Final system words."))
+        let failedChunk = try #require(chunkURLs.withLock { $0[failedSpeaker] })
+        #expect(FileManager.default.fileExists(atPath: failedChunk.path), "Stop returning is not yet durable completion")
+        // Resume merging must carry the deferred audio cleanup through to persistence.
+        let merged = result.overriding(rawTranscript: result.rawTranscript, formattedNotes: result.formattedNotes)
+        #expect(sqlite3_exec(db, "CREATE TRIGGER fail_final_save BEFORE UPDATE ON meetings BEGIN SELECT RAISE(FAIL, 'injected completion failure'); END;", nil, nil, nil) == SQLITE_OK)
+        #expect(throws: (any Error).self) {
+            try controller.persistCompletedMeetingResult(merged, existingMeetingID: meetingID, preparedRecordingSave: .none)
+        }
+        #expect(FileManager.default.fileExists(atPath: failedChunk.path), "A failed completion must preserve recovery audio")
+        #expect(sqlite3_exec(db, "DROP TRIGGER fail_final_save", nil, nil, nil) == SQLITE_OK)
+        _ = try controller.persistCompletedMeetingResult(merged, existingMeetingID: meetingID, preparedRecordingSave: .none)
+        #expect(try store.meeting(id: meetingID)?.rawTranscript.contains("Final microphone words.") == true)
+        #expect(try store.meeting(id: meetingID)?.rawTranscript.contains("Final system words.") == true)
+        for url in chunkURLs.withLock({ Array($0.values) }) {
+            #expect(!FileManager.default.fileExists(atPath: url.path), "Persisted completion can retire the recovery chunks")
+        }
+    }
 
     @Test("An open menu's Stop cannot start a meeting or stop a replacement session")
     @MainActor
@@ -1446,10 +1753,11 @@ private final class ContractSystemAudio: SystemAudioCapturing {
     var isRecording = false
     var isPaused = false
     var startError: String?
+    var recordingURL: URL?
     func start() throws { isRecording = true }
     func pause() { isPaused = true }
     func resume() { isPaused = false }
-    func stop() -> URL? { isRecording = false; return nil }
+    func stop() -> URL? { isRecording = false; return recordingURL }
 }
 
 private final class ContractAecProcessor: MeetingAecProcessor {
@@ -1468,7 +1776,11 @@ private final class ContractAecProcessor: MeetingAecProcessor {
 
 private actor ExclusionPartialEngine: MeetingStreamingPartialEngine {
     private(set) var samples: [Float] = []
-    func setPartialHandler(_ handler: @escaping @Sendable (String) -> Void) {}
+    private let finalText: String?
+    private var handler: (@Sendable (String) -> Void)?
+    init(finalText: String? = nil) { self.finalText = finalText }
+    func setPartialHandler(_ handler: @escaping @Sendable (String) -> Void) { self.handler = handler }
     func process(samples: [Float]) { self.samples += samples }
+    func finish() { if let finalText { handler?(finalText) } }
     func shutdown() {}
 }

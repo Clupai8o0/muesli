@@ -92,6 +92,7 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
     private let directoryName: String
     private let recoversFromInputConfigurationChanges: Bool
     private let observesInputConfigurationChanges: Bool
+    private let reportsInputConfigurationChangesAsFailure: Bool
     private let graphLock = NSRecursiveLock()
     /// Published independently of graphLock: invalidateForTeardown() must land
     /// even while a worker is blocked in engine startup holding graphLock, so
@@ -102,6 +103,7 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
     private let failureCallbackQueue = DispatchQueue(label: "com.muesli.streaming-mic-recorder-failures")
     private var runState = StreamingMicRecorderRunState()
     private var tapInstalled = false
+    private var installedTapBlock: AVAudioNodeTapBlock?
     private var graphPreparedInputDeviceID: AudioObjectID?
     private var isGraphPrepared = false
     private var configurationChangeObserver: (any NSObjectProtocol)?
@@ -131,18 +133,27 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
 
     private static let sampleRate: Double = 16_000
     private static let bufferSize: AVAudioFrameCount = 4096 // 256ms at 16kHz
+    static let errorDomain = "StreamingMicRecorder"
+    static let configurationChangeErrorCode = 12
+
+    static func isConfigurationChangeFailure(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == errorDomain && nsError.code == configurationChangeErrorCode
+    }
 
     init(
         directoryName: String = "muesli-meeting-mic",
         recoversFromInputConfigurationChanges: Bool = false,
         observesInputConfigurationChanges: Bool? = nil,
+        reportsInputConfigurationChangesAsFailure: Bool = false,
         makeEngine: @escaping () -> AVAudioEngine = { AVAudioEngine() }
     ) {
         self.directoryName = directoryName
         self.makeEngine = makeEngine
         self.recoversFromInputConfigurationChanges = recoversFromInputConfigurationChanges
+        self.reportsInputConfigurationChangesAsFailure = reportsInputConfigurationChangesAsFailure
         self.observesInputConfigurationChanges = observesInputConfigurationChanges
-            ?? recoversFromInputConfigurationChanges
+            ?? (recoversFromInputConfigurationChanges || reportsInputConfigurationChangesAsFailure)
     }
 
     deinit {
@@ -266,6 +277,7 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
             throw tapError
         }
         tapInstalled = true
+        installedTapBlock = tapBlock
         emitLatency("app_scoped_tap_install_end")
 
         emitLatency("app_scoped_engine_start_begin")
@@ -498,6 +510,15 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
 
     var testing_hasActiveRecording: Bool { failureLock.withLock { $0.activeRecordingID != nil } }
 
+    func testing_deliverInstalledTapBuffer(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime) {
+        graphLock.lock()
+        let tap = installedTapBlock
+        graphLock.unlock()
+        tap?(buffer, time)
+    }
+
+    var testing_configChangeSettleScheduler: ((TimeInterval, DispatchWorkItem) -> Void)?
+
     private func inputFormatLocked() throws -> AVAudioFormat {
         let state = MuesliAudioGraphReadInputState(engine)
         if let error = state.error { throw error }
@@ -541,12 +562,20 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
     private func scheduleConfigurationChangeRestart(recordingID: UUID) {
         // On configurationChangeQueue. Each notification resets the settle
         // timer; the restart fires once after the burst quiets.
+        guard configurationChangeObserver != nil else { return }
         configChangeRestartItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             self?.handleEngineConfigurationChange(recordingID: recordingID)
         }
         configChangeRestartItem = item
-        configurationChangeQueue.asyncAfter(deadline: .now() + configChangeSettleDelay, execute: item)
+        if let scheduler = testing_configChangeSettleScheduler {
+            let queue = configurationChangeQueue
+            scheduler(configChangeSettleDelay, DispatchWorkItem {
+                queue.async(execute: item)
+            })
+        } else {
+            configurationChangeQueue.asyncAfter(deadline: .now() + configChangeSettleDelay, execute: item)
+        }
     }
 
     private func removeConfigurationChangeObserverIfNeeded() {
@@ -561,11 +590,31 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
         graphLock.lock()
         defer { graphLock.unlock() }
 
-        guard runState.isRunning else { return }
+        guard runState.isRunning, !isPermanentlyInvalidated else { return }
         let mayRestart = failureLock.withLock {
             $0.activeRecordingID == recordingID && !$0.hasReportedFailure
         }
         guard mayRestart else { return }
+
+        if reportsInputConfigurationChangesAsFailure {
+            fputs("[streaming-mic] engine configuration changed; reporting stop to owner\n", stderr)
+            emitLatency("engine_config_change_reported")
+            bufferedCapture?.close()
+            stopEngineAndRemoveTap()
+            drainBufferedCapture(finishingConversion: true)
+            isGraphPrepared = false
+            graphPreparedInputDeviceID = nil
+            removeConfigurationChangeObserverIfNeeded()
+            runState.markConfigurationChangeRestartFailed()
+            reportRecordingFailure(
+                Self.runtimeError(
+                    code: Self.configurationChangeErrorCode,
+                    message: "Microphone audio engine configuration changed"
+                ),
+                recordingID: recordingID
+            )
+            return
+        }
 
         fputs("[streaming-mic] engine configuration changed; restarting input capture\n", stderr)
         emitLatency("engine_config_change_restart_begin")
@@ -739,6 +788,7 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
             return
         }
         tapInstalled = false
+        installedTapBlock = nil
     }
 
     private func discardAudioGraph(after error: Error) {
@@ -748,6 +798,7 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
         // is released without another tap mutation and must never be reused.
         engineStorage = nil
         tapInstalled = false
+        installedTapBlock = nil
         isGraphPrepared = false
         graphPreparedInputDeviceID = nil
     }
@@ -781,7 +832,7 @@ final class StreamingMicRecorder: StreamingDictationRecording, StreamingDictatio
     }
 
     private static func runtimeError(code: Int, message: String) -> NSError {
-        NSError(domain: "StreamingMicRecorder", code: code, userInfo: [
+        NSError(domain: errorDomain, code: code, userInfo: [
             NSLocalizedDescriptionKey: message,
         ])
     }

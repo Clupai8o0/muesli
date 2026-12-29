@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import Foundation
 import os
 
@@ -10,12 +11,19 @@ struct MeetingRecordingRecoveryReference: Codable {
     let databasePath: String
     /// Older references omit this field and retain their original behavior.
     var pendingRetentionDecision: Bool? = nil
+    var previousRecordingPath: String? = nil
+    var supersededRecordingPath: String? = nil
+    var isSeparateContinuation: Bool? = nil
+    var separateContinuationReported: Bool? = nil
 
-    init(meetingID: Int64, startTime: String, databasePath: String, pendingRetentionDecision: Bool? = nil) {
+    init(meetingID: Int64, startTime: String, databasePath: String, pendingRetentionDecision: Bool? = nil, previousRecordingPath: String? = nil, isSeparateContinuation: Bool? = nil, supersededRecordingPath: String? = nil) {
         self.meetingID = meetingID
         self.startTime = startTime
         self.databasePath = databasePath
         self.pendingRetentionDecision = pendingRetentionDecision
+        self.previousRecordingPath = previousRecordingPath
+        self.supersededRecordingPath = supersededRecordingPath
+        self.isSeparateContinuation = isSeparateContinuation
     }
 
     init(from decoder: Decoder) throws {
@@ -23,6 +31,10 @@ struct MeetingRecordingRecoveryReference: Codable {
         meetingID = try values.decode(Int64.self, forKey: .meetingID)
         startTime = try values.decode(String.self, forKey: .startTime)
         databasePath = try values.decode(String.self, forKey: .databasePath)
+        previousRecordingPath = try values.decodeIfPresent(String.self, forKey: .previousRecordingPath)
+        supersededRecordingPath = try values.decodeIfPresent(String.self, forKey: .supersededRecordingPath)
+        isSeparateContinuation = try values.decodeIfPresent(Bool.self, forKey: .isSeparateContinuation)
+        separateContinuationReported = try values.decodeIfPresent(Bool.self, forKey: .separateContinuationReported)
         if !values.contains(.pendingRetentionDecision) {
             pendingRetentionDecision = nil
         } else if try values.decodeNil(forKey: .pendingRetentionDecision) {
@@ -156,7 +168,12 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
     func finishMicrophone() throws -> URL? {
         try lock.withLock { state in
             guard let result = closeFile(state: &state) else { return nil }
-            if let failure = result.failure { throw failure }
+            if let failure = result.failure {
+                // closeFile resets the handle, but cancel still owns this partial
+                // file when concatenation cannot finish it successfully.
+                state.fileURL = result.url
+                throw failure
+            }
             return result.bytes > 0 ? result.url : nil
         }
     }
@@ -223,22 +240,37 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
         }
     }
 
+    @concurrent
     static func persistTemporaryRecordingAsync(
         from tempURL: URL,
         meetingTitle: String,
         startedAt: Date,
         supportDirectory: URL,
-        fileFormat: MeetingRecordingFileFormat = .m4a
+        fileFormat: MeetingRecordingFileFormat = .m4a,
+        appendingTo previousRecordingURL: URL? = nil,
+        preservingSource: Bool = false,
+        synchronize: @Sendable (URL) throws -> Void = { try MeetingRecordingWriter.synchronizeRecording(at: $0) }
     ) async throws -> URL {
-        _ = try WavWriter.repairIncrementalWAV(at: tempURL)
-        guard let source = try? AVAudioFile(forReading: tempURL),
-              source.length > 0,
-              source.fileFormat.streamDescription.pointee.mFormatID == kAudioFormatLinearPCM else {
-            throw NSError(
-                domain: "MeetingRecordingWriter",
-                code: 4,
-                userInfo: [NSLocalizedDescriptionKey: "Could not validate the retained meeting WAV file."]
-            )
+        // A durable continuation may already be compressed. Concatenation's
+        // bounded decoder validates both clips without modifying either source.
+        if !preservingSource || previousRecordingURL == nil {
+            _ = try WavWriter.repairIncrementalWAV(at: tempURL)
+            guard let source = try? AVAudioFile(forReading: tempURL),
+                  source.length > 0,
+                  source.fileFormat.streamDescription.pointee.mFormatID == kAudioFormatLinearPCM else {
+                throw NSError(
+                    domain: "MeetingRecordingWriter",
+                    code: 4,
+                    userInfo: [NSLocalizedDescriptionKey: "Could not validate the retained meeting WAV file."]
+                )
+            }
+        }
+
+        let sourceURL = try previousRecordingURL.map {
+            try concatenateRecordings([$0, tempURL])
+        } ?? tempURL
+        defer {
+            if sourceURL != tempURL { try? FileManager.default.removeItem(at: sourceURL) }
         }
 
         let recordingsDirectory = supportDirectory
@@ -249,24 +281,120 @@ final class MeetingRecordingWriter: FeedbackCaptureAudioWriting {
         )
 
         let destinationURL = recordingsDirectory.appendingPathComponent(
-            "\(fileNamePrefix(for: startedAt, title: meetingTitle)).\(fileFormat.fileExtension)"
+            "\(UUID().uuidString)-\(fileNamePrefix(for: startedAt, title: meetingTitle)).\(fileFormat.fileExtension)"
         )
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try FileManager.default.removeItem(at: destinationURL)
-        }
         switch fileFormat {
         case .m4a:
+            let temporaryURL = destinationURL.deletingPathExtension().appendingPathExtension("partial.m4a")
+            defer { try? FileManager.default.removeItem(at: temporaryURL) }
             do {
-                try await transcodeWAVToM4AAsync(sourceURL: tempURL, destinationURL: destinationURL)
-                try FileManager.default.removeItem(at: tempURL)
+                try await transcodeWAVToM4AAsync(sourceURL: sourceURL, destinationURL: temporaryURL)
+                try synchronize(temporaryURL)
+                try FileManager.default.moveItem(at: temporaryURL, to: destinationURL)
             } catch {
                 try? FileManager.default.removeItem(at: destinationURL)
                 throw error
             }
         case .wav:
-            try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+            try synchronize(sourceURL)
+            if preservingSource && sourceURL == tempURL {
+                try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
+            } else {
+                try FileManager.default.moveItem(at: sourceURL, to: destinationURL)
+            }
+        }
+        if !preservingSource && (sourceURL != tempURL || fileFormat == .m4a) {
+            try? FileManager.default.removeItem(at: tempURL)
         }
         return destinationURL
+    }
+
+    /// Do not retire source clips until the replacement has reached the drive.
+    static func synchronizeRecording(at url: URL) throws {
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        if fcntl(handle.fileDescriptor, F_FULLFSYNC) == 0 { return }
+        // Network and some external volumes do not implement F_FULLFSYNC; fall back to
+        // fsync there, as SQLite does, rather than failing every retained save.
+        let fullSyncError = errno
+        guard fullSyncError == ENOTSUP || fullSyncError == EINVAL || fullSyncError == ENOTTY,
+              fsync(handle.fileDescriptor) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: fullSyncError == ENOTSUP || fullSyncError == EINVAL
+                || fullSyncError == ENOTTY ? errno : fullSyncError) ?? .EIO)
+        }
+    }
+
+    /// Decode WAV or compressed clips one second at a time, resampled to the
+    /// writer's 16 kHz mono format, without holding a whole-call buffer in memory.
+    /// Uses AVFoundation only so this file stays self-contained.
+    private static func concatenateRecordings(_ urls: [URL]) throws -> URL {
+        let writer = try MeetingRecordingWriter()
+        defer { writer.cancel() }
+        guard let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000,
+                                         channels: 1, interleaved: true) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        var frame: Int64 = 0
+        for url in urls {
+            let file = try AVAudioFile(forReading: url)
+            let source = file.processingFormat
+            guard file.length > 0,
+                  let converter = AVAudioConverter(from: source, to: target),
+                  let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(source.sampleRate)) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            converter.downmix = true
+            let outputCapacity = AVAudioFrameCount(16_000 * 2)
+            var inputDone = false
+            while true {
+                try Task.checkCancellation()
+                guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: outputCapacity) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                var readError: Error?
+                let status = converter.convert(to: output, error: nil) { _, inputStatus in
+                    // AVAudioFile throws eofErr rather than returning an empty read.
+                    if inputDone || file.framePosition >= file.length {
+                        inputDone = true
+                        inputStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    do {
+                        try file.read(into: input)
+                    } catch let error as NSError where error.domain == NSOSStatusErrorDomain && error.code == -39 {
+                        // Compressed files can decode a little short of their stated length.
+                        inputDone = true
+                        inputStatus.pointee = .endOfStream
+                        return nil
+                    } catch {
+                        readError = error
+                        inputStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    if input.frameLength == 0 {
+                        inputDone = true
+                        inputStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    inputStatus.pointee = .haveData
+                    return input
+                }
+                if let readError { throw readError }
+                guard status != .error else { throw CocoaError(.fileReadCorruptFile) }
+                let count = Int(output.frameLength)
+                if count > 0, let channel = output.int16ChannelData {
+                    guard frame + Int64(count) <= Int64(UInt32.max - 36) / 2 else {
+                        throw CocoaError(.fileReadTooLarge)
+                    }
+                    try writer.appendMicrophone(Array(UnsafeBufferPointer(start: channel[0], count: count)),
+                                                startFrame: frame)
+                    frame += Int64(count)
+                }
+                if status == .endOfStream { break }
+            }
+        }
+        guard let result = try writer.finishMicrophone() else { throw CocoaError(.fileReadCorruptFile) }
+        return result
     }
 
     private func append(_ samples: [Int16], toMic: Bool) {

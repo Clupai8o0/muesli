@@ -1,5 +1,6 @@
 import Testing
 import AppKit
+import AVFoundation
 import Foundation
 import MuesliCore
 import SQLite3
@@ -1230,6 +1231,37 @@ struct MeetingsNavigationTests {
         #expect(try store.meeting(id: id)?.savedRecordingPath == "/saved/recovery.wav")
     }
 
+    @Test("failed resumed Stop restores the earlier audio without losing its continuation")
+    func failedResumedStopRestoresEarlierRecording() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let continuation = recordings.appendingPathComponent("continuation.wav")
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        try WavWriter.writeWAV(samples: [0.3, 0.4], to: continuation)
+        let id = try insertMeeting(in: store, title: "Resumed", savedRecordingPath: prior.path)
+        _ = try store.prepareMeetingForResume(id: id)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let meeting = try #require(try store.meeting(id: id))
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: continuation.path,
+            previousRecordingPath: prior.path, isSeparateContinuation: true)
+        #expect(controller.attachEarlyMeetingRecording(id: id, path: continuation.path))
+        let referenceURL = MeetingRecordingRecoveryReference.url(for: continuation)
+        let referenceData = try Data(contentsOf: referenceURL)
+
+        controller.resolveLiveMeetingAfterStopFailure(id: id, retainedRecordingPath: continuation.path)
+
+        let restored = try #require(try store.meeting(id: id))
+        #expect(restored.status == .completed)
+        #expect(restored.savedRecordingPath == prior.path)
+        #expect(FileManager.default.fileExists(atPath: prior.path))
+        #expect(FileManager.default.fileExists(atPath: continuation.path))
+        #expect(try Data(contentsOf: referenceURL) == referenceData)
+    }
+
     @Test("Recording recovery references decode legacy and pending decisions")
     func recordingRecoveryDecisionCompatibility() throws {
         let legacy = Data(#"{"meetingID":1,"startTime":"date","databasePath":"/local"}"#.utf8)
@@ -1538,6 +1570,830 @@ struct MeetingsNavigationTests {
         })
         #expect(failed.path == nil)
         #expect(failed.error != nil)
+    }
+
+    @Test("resumed recording fallback retains the earlier path and separately saves the continuation")
+    func resumedRecordingFallbackKeepsEarlierPath() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let prior = root.appendingPathComponent("prior.wav")
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        let continuation = root.appendingPathComponent("continuation.wav")
+        let request = MeetingRecordingSaveRequest(
+            tempURL: continuation, meetingTitle: "Resumed", startedAt: Date(), supportDirectory: root,
+            fileFormat: .m4a, previousRecordingURL: prior
+        )
+        let prepared = await MuesliController.prepareRecoverableMeetingRecording(request, save: { request in
+            if request.previousRecordingURL != nil {
+                return PreparedMeetingRecordingSave(path: nil, error: .failedToSaveRecording(underlying: CocoaError(.fileReadCorruptFile)))
+            }
+            return PreparedMeetingRecordingSave(path: continuation.path, error: nil)
+        })
+        #expect(prepared.path == prior.path)
+        #expect(prepared.separateRecordingPath == continuation.path)
+        #expect(prepared.error?.localizedDescription.contains(continuation.path) == true)
+        #expect(FileManager.default.fileExists(atPath: prior.path))
+    }
+
+    @Test("unplayable combined exports fall back without deleting either source", arguments: [false, true], [false, true])
+    func unplayableCombinedExportKeepsSources(corrupt: Bool, pending: Bool) async throws {
+        let root = makeSupportDirectory()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let prior = root.appendingPathComponent("prior.wav")
+        let continuation = root.appendingPathComponent("continuation.wav")
+        let combined = root.appendingPathComponent("combined.m4a")
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        try WavWriter.writeWAV(samples: [0.3, 0.4], to: continuation)
+        let request = MeetingRecordingSaveRequest(tempURL: continuation, meetingTitle: "Resumed", startedAt: Date(),
+            supportDirectory: root, fileFormat: .m4a, previousRecordingURL: prior,
+            allowsSeparateFallback: !pending, preservesSource: true)
+
+        let prepared = await MuesliController.prepareRecoverableMeetingRecording(request, save: { request in
+            if request.previousRecordingURL != nil {
+                try? (corrupt ? Data("not audio".utf8) : Data()).write(to: combined)
+                return PreparedMeetingRecordingSave(path: combined.path, error: nil)
+            }
+            return PreparedMeetingRecordingSave(path: continuation.path, error: nil)
+        })
+
+        #expect(prepared.path == (pending ? continuation.path : prior.path))
+        #expect(prepared.separateRecordingPath == continuation.path)
+        #expect(prepared.error != nil)
+        #expect(FileManager.default.fileExists(atPath: prior.path))
+        #expect(FileManager.default.fileExists(atPath: continuation.path))
+        #expect(!FileManager.default.fileExists(atPath: combined.path))
+    }
+
+    @Test("deferred resumed retention preserves a separate continuation with its decision pending")
+    func deferredResumeSavesSeparateFallback() async throws {
+        let prior = FileManager.default.temporaryDirectory.appendingPathComponent("prior-\(UUID().uuidString).wav")
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        defer { try? FileManager.default.removeItem(at: prior) }
+        let request = MeetingRecordingSaveRequest(
+            tempURL: URL(fileURLWithPath: "/unused.wav"), meetingTitle: "Resumed", startedAt: Date(),
+            supportDirectory: prior.deletingLastPathComponent(), fileFormat: .m4a,
+            previousRecordingURL: prior, allowsSeparateFallback: false
+        )
+        let prepared = await MuesliController.prepareRecoverableMeetingRecording(request, save: { request in
+            if request.previousRecordingURL != nil {
+                return PreparedMeetingRecordingSave(path: nil, error: .failedToSaveRecording(underlying: CocoaError(.fileReadCorruptFile)))
+            }
+            return PreparedMeetingRecordingSave(path: "/saved/continuation.wav", error: nil)
+        })
+        #expect(prepared.path == "/saved/continuation.wav")
+        #expect(prepared.separateRecordingPath == "/saved/continuation.wav")
+        #expect(prepared.error != nil)
+    }
+
+    @Test("unusable earlier audio is excluded from deferred continuation publication", arguments: [false, true])
+    func deferredResumeSkipsUnusableEarlierAudio(corrupt: Bool) async throws {
+        let root = makeSupportDirectory()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let prior = root.appendingPathComponent("prior.wav")
+        if corrupt { try Data("not audio".utf8).write(to: prior) }
+        let continuation = root.appendingPathComponent("continuation.wav")
+        try WavWriter.writeWAV(samples: [0.3, 0.4], to: continuation)
+        let request = MeetingRecordingSaveRequest(tempURL: continuation, meetingTitle: "Resumed", startedAt: Date(),
+            supportDirectory: root, fileFormat: .wav, previousRecordingURL: prior, allowsSeparateFallback: false)
+        let saved = await MuesliController.prepareRecoverableMeetingRecording(request, save: { request in
+            #expect(request.previousRecordingURL == nil)
+            if request.previousRecordingURL != nil {
+                return PreparedMeetingRecordingSave(path: nil, error: .failedToSaveRecording(underlying: CocoaError(.fileReadCorruptFile)))
+            }
+            return PreparedMeetingRecordingSave(path: continuation.path, error: nil)
+        })
+        #expect(saved.path == continuation.path)
+        #expect(saved.error == nil, "The deferred decision must remain pending after a standalone save")
+        let store = try makeStore()
+        let id = try insertMeeting(in: store, title: "Deferred", savedRecordingPath: prior.path)
+        let meeting = try #require(try store.meeting(id: id))
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: root))
+        try controller.preservePreparedMeetingRecordingReference(meeting: meeting, prepared: saved,
+            pendingRetentionDecision: true, previousRecordingPath: prior.path)
+        #expect(controller.attachEarlyMeetingRecording(id: id, path: continuation.path))
+        #expect(try store.meeting(id: id)?.savedRecordingPath == continuation.path)
+        let reference = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self,
+            from: Data(contentsOf: MeetingRecordingRecoveryReference.url(for: continuation)))
+        #expect(reference.pendingRetentionDecision == true)
+        if corrupt { #expect(FileManager.default.fileExists(atPath: prior.path)) }
+    }
+
+    @Test("skipping an unreadable earlier clip never authorizes deleting it",
+          arguments: [false, true], ["attached", "failed-attachment", "missing-sidecar"])
+    func skippedEarlierRecordingSurvivesCombine(pending: Bool, state: String) async throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("truncated.m4a")
+        let continuation = recordings.appendingPathComponent("continuation.wav")
+        let truncatedAudio = Data("crash-truncated audio".utf8)
+        try truncatedAudio.write(to: prior)
+        try WavWriter.writeWAV(samples: [0.3, 0.4], to: continuation)
+        let id = try insertMeeting(in: store, title: "Skipped earlier audio", savedRecordingPath: prior.path)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let meeting = try #require(try store.meeting(id: id))
+        if state != "missing-sidecar" {
+            try controller.preserveMeetingRecordingReference(meeting: meeting, path: continuation.path,
+                pendingRetentionDecision: pending, previousRecordingPath: prior.path, isSeparateContinuation: true)
+        }
+        let referenceURL = MeetingRecordingRecoveryReference.url(for: continuation)
+        let referenceData = try? Data(contentsOf: referenceURL)
+        let attachmentFails = state == "failed-attachment"
+        var db: OpaquePointer?
+        #expect(sqlite3_open(store.resolvedDatabaseURL.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        if attachmentFails {
+            #expect(sqlite3_exec(db, "CREATE TRIGGER fail_skipped_path BEFORE UPDATE OF saved_recording_path ON meetings BEGIN SELECT RAISE(FAIL, 'injected attachment failure'); END;", nil, nil, nil) == SQLITE_OK)
+        }
+        #expect(controller.attachEarlyMeetingRecording(id: id, path: continuation.path) == !attachmentFails)
+
+        let prepared = await controller.combineRetainedMeetingRecording(meeting: meeting,
+            continuation: PreparedMeetingRecordingSave(path: continuation.path, error: nil),
+            previousRecordingPath: prior.path, pendingRetentionDecision: pending)
+
+        #expect(prepared.path == continuation.path)
+        #expect(prepared.error == nil)
+        let reference = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self,
+            from: Data(contentsOf: referenceURL))
+        #expect(reference.isSeparateContinuation == true, "The clip does not contain the earlier audio")
+        #expect(reference.previousRecordingPath == prior.path)
+        #expect(reference.pendingRetentionDecision == pending)
+        if let referenceData {
+            #expect(try Data(contentsOf: referenceURL) == referenceData, "A skipped combine must not rewrite standalone recovery metadata")
+        }
+        if attachmentFails {
+            #expect(sqlite3_exec(db, "DROP TRIGGER fail_skipped_path", nil, nil, nil) == SQLITE_OK)
+        }
+        if pending {
+            #expect(controller.attachEarlyMeetingRecording(id: id, path: continuation.path))
+            try controller.applyMeetingRecordingRetentionDecision(id: id, path: continuation.path, keep: true,
+                previousRecordingPath: prior.path)
+        } else {
+            controller.recoverRetainedMeetingRecordings(reportSeparateRecording: { _ in })
+        }
+        let saved = try store.meeting(id: id)?.savedRecordingPath
+        #expect(saved.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() } == continuation.resolvingSymlinksInPath())
+        #expect(FileManager.default.fileExists(atPath: prior.path))
+        #expect(try Data(contentsOf: prior) == truncatedAudio)
+    }
+
+    @Test("combined recording attachment and recovery remove only unshared earlier audio",
+          arguments: [false, true], [false, true])
+    func resumedRecordingRecoveryAttachesCombinedClip(alreadyAttached: Bool, shared: Bool) throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let recordings = support.appendingPathComponent("meeting-recordings", isDirectory: true)
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior-\(UUID().uuidString).wav")
+        let combined = recordings.appendingPathComponent("combined-\(UUID().uuidString).wav")
+        defer {
+            try? FileManager.default.removeItem(at: prior)
+            try? FileManager.default.removeItem(at: combined)
+            try? FileManager.default.removeItem(at: MeetingRecordingRecoveryReference.url(for: combined))
+        }
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        try WavWriter.writeWAV(samples: [0.1, 0.2, 0.3, 0.4], to: combined)
+        let start = Date()
+        let id = try store.insertMeeting(title: "Resumed", calendarEventID: nil, startTime: start, endTime: start,
+            rawTranscript: "Prior", formattedNotes: "Notes", micAudioPath: nil, systemAudioPath: nil, savedRecordingPath: prior.path)
+        _ = try store.prepareMeetingForResume(id: id)
+        let meeting = try #require(try store.meeting(id: id))
+        if shared { try insertMeeting(in: store, title: "Shared audio", savedRecordingPath: prior.path) }
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: combined.path, previousRecordingPath: prior.path)
+
+        if alreadyAttached {
+            #expect(controller.attachEarlyMeetingRecording(id: id, path: combined.path))
+            #expect(FileManager.default.fileExists(atPath: prior.path) == shared)
+            // Simulate interruption after the database write, before cleanup.
+            if !shared { try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior) }
+            try controller.preserveMeetingRecordingReference(meeting: meeting, path: combined.path, previousRecordingPath: prior.path)
+        }
+
+        controller.recoverRetainedMeetingRecordings()
+
+        // The support directory may be reported through /private/var; compare resolved paths.
+        let saved = try store.meeting(id: id)?.savedRecordingPath
+        #expect(saved.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+            == combined.resolvingSymlinksInPath().path, "saved: \(saved ?? "nil")")
+        #expect(FileManager.default.fileExists(atPath: prior.path) == shared)
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: combined).path))
+    }
+
+    @Test("keeping deferred combined audio deletes the earlier clip only after approval")
+    func keepingDeferredCombinedRecordingCleansEarlierClip() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav"), combined = recordings.appendingPathComponent("combined.wav")
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        try WavWriter.writeWAV(samples: [0.1, 0.2, 0.3, 0.4], to: combined)
+        let id = try insertMeeting(in: store, title: "Deferred", savedRecordingPath: prior.path)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let meeting = try #require(try store.meeting(id: id))
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: combined.path,
+            pendingRetentionDecision: true, previousRecordingPath: prior.path)
+        #expect(controller.attachEarlyMeetingRecording(id: id, path: combined.path))
+        #expect(FileManager.default.fileExists(atPath: prior.path))
+        try controller.applyMeetingRecordingRetentionDecision(id: id, path: combined.path, keep: true, previousRecordingPath: prior.path)
+        #expect(!FileManager.default.fileExists(atPath: prior.path))
+        #expect(try store.meeting(id: id)?.savedRecordingPath == combined.path)
+    }
+
+    @Test("a separate continuation remains recoverable when relaunch still points to the earlier audio")
+    func separateContinuationHasDurableRecoveryReference() async throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav"), continuation = recordings.appendingPathComponent("continuation.wav")
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        try WavWriter.writeWAV(samples: [0.3, 0.4], to: continuation)
+        let id = try insertMeeting(in: store, title: "Separate", savedRecordingPath: prior.path)
+        let meeting = try #require(try store.meeting(id: id))
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let request = MeetingRecordingSaveRequest(tempURL: continuation, meetingTitle: "Separate", startedAt: Date(),
+            supportDirectory: support, fileFormat: .wav, previousRecordingURL: prior)
+        let prepared = await MuesliController.prepareRecoverableMeetingRecording(request, save: { request in
+            request.previousRecordingURL == nil ? PreparedMeetingRecordingSave(path: continuation.path, error: nil) :
+                PreparedMeetingRecordingSave(path: nil, error: .failedToSaveRecording(underlying: CocoaError(.fileReadCorruptFile)))
+        })
+        try controller.preservePreparedMeetingRecordingReference(meeting: meeting, prepared: prepared,
+            pendingRetentionDecision: false, previousRecordingPath: prior.path)
+        let referenceURL = MeetingRecordingRecoveryReference.url(for: continuation)
+        #expect(FileManager.default.fileExists(atPath: referenceURL.path))
+        let restarted = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        var reported: [String] = []
+        restarted.recoverRetainedMeetingRecordings(reportSeparateRecording: { reported.append($0) })
+        #expect(reported.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() } == [continuation.resolvingSymlinksInPath()])
+        #expect(try store.meeting(id: id)?.savedRecordingPath == prior.path)
+        #expect(FileManager.default.fileExists(atPath: referenceURL.path))
+        #expect(FileManager.default.fileExists(atPath: prior.path))
+    }
+
+    @Test("a combined recording recovers a failed attachment over its durable continuation")
+    func combinedRecordingRecoversOverContinuation() async throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let continuation = recordings.appendingPathComponent("continuation.wav")
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        try WavWriter.writeWAV(samples: [0.3, 0.4], to: continuation)
+        let id = try insertMeeting(in: store, title: "Combined", savedRecordingPath: prior.path)
+        let configStore = makeTestConfigStore(supportDirectory: support)
+        let controller = makeController(dictationStore: store, configStore: configStore)
+        controller.updateConfig { $0.meetingRecordingFileFormat = MeetingRecordingFileFormat.wav.rawValue }
+        let meeting = try #require(try store.meeting(id: id))
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: continuation.path,
+            previousRecordingPath: prior.path, isSeparateContinuation: true)
+        #expect(controller.attachEarlyMeetingRecording(id: id, path: continuation.path))
+        var db: OpaquePointer?
+        #expect(sqlite3_open(store.resolvedDatabaseURL.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        #expect(sqlite3_exec(db, "CREATE TRIGGER fail_combined_path BEFORE UPDATE OF saved_recording_path ON meetings BEGIN SELECT RAISE(FAIL, 'injected'); END;", nil, nil, nil) == SQLITE_OK)
+        let prepared = await controller.combineRetainedMeetingRecording(meeting: meeting,
+            continuation: PreparedMeetingRecordingSave(path: continuation.path, error: nil),
+            previousRecordingPath: prior.path, pendingRetentionDecision: false)
+        let combined = try #require(prepared.path)
+        #expect(combined != continuation.path)
+        #expect(try store.meeting(id: id)?.savedRecordingPath == continuation.path)
+        #expect(FileManager.default.fileExists(atPath: prior.path))
+        #expect(FileManager.default.fileExists(atPath: continuation.path))
+        #expect(FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: URL(fileURLWithPath: combined)).path))
+        #expect(sqlite3_exec(db, "DROP TRIGGER fail_combined_path", nil, nil, nil) == SQLITE_OK)
+        let escapedCombined = URL(fileURLWithPath: combined).lastPathComponent.replacingOccurrences(of: "'", with: "''")
+        #expect(sqlite3_exec(db, "CREATE TRIGGER fail_combined_path BEFORE UPDATE OF saved_recording_path ON meetings WHEN NEW.saved_recording_path LIKE '%/\(escapedCombined)' BEGIN SELECT RAISE(FAIL, 'injected'); END;", nil, nil, nil) == SQLITE_OK)
+
+        let restarted = makeController(dictationStore: store, configStore: configStore)
+        var reported: [String] = []
+        restarted.recoverRetainedMeetingRecordings(reportSeparateRecording: { reported.append($0) })
+        #expect(try store.meeting(id: id)?.savedRecordingPath == continuation.path)
+        #expect(reported.isEmpty, "A failed replacement must not replay its superseded continuation")
+        #expect(sqlite3_exec(db, "DROP TRIGGER fail_combined_path", nil, nil, nil) == SQLITE_OK)
+        restarted.recoverRetainedMeetingRecordings(reportSeparateRecording: { reported.append($0) })
+
+        let recoveredPath = try store.meeting(id: id)?.savedRecordingPath
+        #expect(recoveredPath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() }
+            == URL(fileURLWithPath: combined).resolvingSymlinksInPath())
+        #expect(reported.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: prior.path))
+        #expect(!FileManager.default.fileExists(atPath: continuation.path))
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: continuation).path))
+    }
+
+    @Test("recovery sync failure leaves the old attachment and both source clips intact", arguments: [false, true])
+    func combinedRecoverySyncFailureDoesNotAttachOrDeleteSources(pending: Bool) throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let continuation = recordings.appendingPathComponent("continuation.wav")
+        let combined = recordings.appendingPathComponent("combined.wav")
+        for audio in [prior, continuation, combined] { try WavWriter.writeWAV(samples: [0.1, 0.2], to: audio) }
+        let id = try insertMeeting(in: store, title: "Recovery sync failure", savedRecordingPath: prior.path)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let meeting = try #require(try store.meeting(id: id))
+        // Legacy sidecars may not have passed the new publication sync barrier.
+        try MeetingRecordingRecoveryReference(meetingID: id, startTime: meeting.startTime,
+            databasePath: store.resolvedDatabaseURL.standardizedFileURL.path,
+            pendingRetentionDecision: pending, previousRecordingPath: prior.path,
+            supersededRecordingPath: continuation.path).write(beside: combined)
+        let sidecar = MeetingRecordingRecoveryReference.url(for: combined)
+        let referenceBytes = try Data(contentsOf: sidecar)
+
+        controller.recoverRetainedMeetingRecordings(reportSeparateRecording: { _ in }, synchronize: { audio in
+            #expect(audio.resolvingSymlinksInPath() == combined.resolvingSymlinksInPath())
+            throw CocoaError(.fileWriteUnknown)
+        })
+
+        let saved = try #require(try store.meeting(id: id)?.savedRecordingPath)
+        #expect(URL(fileURLWithPath: saved).resolvingSymlinksInPath() == prior.resolvingSymlinksInPath())
+        for audio in [prior, continuation, combined] { #expect(FileManager.default.fileExists(atPath: audio.path)) }
+        #expect(try Data(contentsOf: sidecar) == referenceBytes)
+    }
+
+    @Test("recovery keeps a rejected combined clip when its continuation is unavailable", arguments: [false, true])
+    func rejectedCombinedRecoveryKeepsOnlyContinuationCopy(corruptContinuation: Bool) throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let continuation = recordings.appendingPathComponent("continuation.wav")
+        let combined = recordings.appendingPathComponent("combined.m4a")
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        if corruptContinuation { try Data("not audio".utf8).write(to: continuation) }
+        let combinedBytes = Data("unreadable combined audio".utf8)
+        try combinedBytes.write(to: combined)
+        let id = try insertMeeting(in: store, title: "Missing continuation", savedRecordingPath: combined.path)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let meeting = try #require(try store.meeting(id: id))
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: combined.path,
+            previousRecordingPath: prior.path, supersededRecordingPath: continuation.path)
+        let sidecar = MeetingRecordingRecoveryReference.url(for: combined)
+        let referenceBytes = try Data(contentsOf: sidecar)
+
+        for _ in 0..<2 {
+            controller.recoverRetainedMeetingRecordings(reportSeparateRecording: { _ in })
+            let recovered = try #require(try store.meeting(id: id)?.savedRecordingPath)
+            #expect(URL(fileURLWithPath: recovered).resolvingSymlinksInPath() == prior.resolvingSymlinksInPath())
+            #expect(try Data(contentsOf: combined) == combinedBytes)
+            #expect(try Data(contentsOf: sidecar) == referenceBytes)
+        }
+    }
+
+    @Test("combined recovery removes only confirmed malformed exports with a playable continuation",
+          arguments: [false, true], [NSOSStatusErrorDomain, "com.apple.coreaudio.avfaudio"])
+    func combinedRecoveryDistinguishesCorruptionFromIOFailure(corrupt: Bool, errorDomain: String) throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let continuation = recordings.appendingPathComponent("continuation.wav")
+        let combined = recordings.appendingPathComponent("combined.m4a")
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        try WavWriter.writeWAV(samples: [0.3, 0.4], to: continuation)
+        try Data("unavailable export".utf8).write(to: combined)
+        let id = try insertMeeting(in: store, title: "I/O failure", savedRecordingPath: combined.path)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let meeting = try #require(try store.meeting(id: id))
+        // A crash after the combine leaves the continuation's own sidecar too; it must stay
+        // deferred while the combined file is only temporarily unreadable.
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: continuation.path,
+            previousRecordingPath: prior.path, isSeparateContinuation: true)
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: combined.path,
+            previousRecordingPath: prior.path, supersededRecordingPath: continuation.path)
+        let sidecar = MeetingRecordingRecoveryReference.url(for: combined)
+        let referenceBytes = try Data(contentsOf: sidecar)
+        var reported: [String] = []
+
+        controller.recoverRetainedMeetingRecordings(reportSeparateRecording: { reported.append($0) },
+            recordingLength: { _ in
+                throw NSError(domain: errorDomain,
+                    code: Int(corrupt ? kAudioFileInvalidFileError : kAudioFilePermissionsError))
+            })
+
+        let recovered = try #require(try store.meeting(id: id)?.savedRecordingPath)
+        // A retryable read failure changes nothing: no fallback, no separate continuation
+        // sidecar, report or prompt, so a later readable launch cannot contradict them.
+        #expect(URL(fileURLWithPath: recovered).resolvingSymlinksInPath()
+            == (corrupt ? prior : combined).resolvingSymlinksInPath())
+        #expect(FileManager.default.fileExists(atPath: combined.path) == !corrupt)
+        #expect(FileManager.default.fileExists(atPath: sidecar.path) == !corrupt)
+        if !corrupt { #expect(try Data(contentsOf: sidecar) == referenceBytes) }
+        #expect(FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: continuation).path))
+        #expect(reported.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() }
+            == (corrupt ? [continuation.resolvingSymlinksInPath()] : []))
+    }
+
+    @Test("launch recovery removes partial exports left by a crash and keeps finished audio")
+    func recoveryRemovesOrphanedPartialExports() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let partial = recordings.appendingPathComponent("\(UUID().uuidString)-meeting.partial.m4a")
+        let finished = recordings.appendingPathComponent("finished.wav")
+        let active = recordings.appendingPathComponent("\(UUID().uuidString)-active.partial.m4a")
+        try Data("half an export".utf8).write(to: partial)
+        try Data("still exporting".utf8).write(to: active)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3_600)], ofItemAtPath: partial.path)
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: finished)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+
+        controller.recoverRetainedMeetingRecordings()
+
+        #expect(!FileManager.default.fileExists(atPath: partial.path))
+        #expect(FileManager.default.fileExists(atPath: active.path), "A recently written partial may belong to a live export")
+        #expect(FileManager.default.fileExists(atPath: finished.path))
+    }
+
+    @Test("recovery rejects empty or corrupt combined audio and retains both playable sources",
+          arguments: [false, true], ["prior", "continuation", "combined", "combined-without-sidecar"])
+    func unplayableCombinedRecoveryKeepsSources(corrupt: Bool, attachment: String) throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let continuation = recordings.appendingPathComponent("continuation.wav")
+        let combined = recordings.appendingPathComponent("combined.m4a")
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        try WavWriter.writeWAV(samples: [0.3, 0.4], to: continuation)
+        try (corrupt ? Data("not audio".utf8) : Data()).write(to: combined)
+        let saved = attachment == "continuation" ? continuation : prior
+        let id = try insertMeeting(in: store, title: "Interrupted combine", savedRecordingPath: saved.path)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let meeting = try #require(try store.meeting(id: id))
+        if attachment != "combined-without-sidecar" {
+            try controller.preserveMeetingRecordingReference(meeting: meeting, path: continuation.path,
+                previousRecordingPath: prior.path, isSeparateContinuation: true)
+        }
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: combined.path,
+            previousRecordingPath: prior.path, supersededRecordingPath: continuation.path)
+        if attachment.hasPrefix("combined") {
+            #expect(controller.attachEarlyMeetingRecording(id: id, path: combined.path))
+            #expect(FileManager.default.fileExists(atPath: prior.path))
+            #expect(FileManager.default.fileExists(atPath: continuation.path))
+        }
+
+        var reported: [String] = []
+        controller.recoverRetainedMeetingRecordings(reportSeparateRecording: { reported.append($0) })
+        #expect(reported.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() } == [continuation.resolvingSymlinksInPath()],
+            "A continuation sidecar recreated during recovery must be processed on this launch")
+        controller.recoverRetainedMeetingRecordings(reportSeparateRecording: { reported.append($0) })
+
+        let recovered = try #require(try store.meeting(id: id)?.savedRecordingPath)
+        #expect(URL(fileURLWithPath: recovered).resolvingSymlinksInPath() == prior.resolvingSymlinksInPath())
+        #expect(try AVAudioFile(forReading: URL(fileURLWithPath: recovered)).length > 0)
+        #expect(FileManager.default.fileExists(atPath: prior.path))
+        #expect(FileManager.default.fileExists(atPath: continuation.path))
+        #expect(!FileManager.default.fileExists(atPath: combined.path))
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: combined).path))
+        let reference = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self,
+            from: Data(contentsOf: MeetingRecordingRecoveryReference.url(for: continuation)))
+        #expect(reference.isSeparateContinuation == true)
+        #expect(reference.previousRecordingPath == prior.path)
+        #expect(reported.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() } == [continuation.resolvingSymlinksInPath()])
+    }
+
+    @Test("deferred Keep preserves recovery when combined audio is unplayable")
+    func unplayableDeferredCombinedKeepPreservesRecovery() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let continuation = recordings.appendingPathComponent("continuation.wav")
+        let combined = recordings.appendingPathComponent("combined.m4a")
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        try WavWriter.writeWAV(samples: [0.3, 0.4], to: continuation)
+        try Data().write(to: combined)
+        let id = try insertMeeting(in: store, title: "Deferred interrupted combine", savedRecordingPath: combined.path)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let meeting = try #require(try store.meeting(id: id))
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: continuation.path,
+            pendingRetentionDecision: true, previousRecordingPath: prior.path, isSeparateContinuation: true)
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: combined.path,
+            pendingRetentionDecision: true, previousRecordingPath: prior.path, supersededRecordingPath: continuation.path)
+
+        try controller.applyMeetingRecordingRetentionDecision(id: id, path: combined.path, keep: true,
+            previousRecordingPath: prior.path)
+
+        #expect(FileManager.default.fileExists(atPath: prior.path))
+        #expect(FileManager.default.fileExists(atPath: continuation.path))
+        let reference = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self,
+            from: Data(contentsOf: MeetingRecordingRecoveryReference.url(for: combined)))
+        #expect(reference.pendingRetentionDecision == false)
+        #expect(reference.previousRecordingPath == prior.path)
+        #expect(reference.supersededRecordingPath == continuation.path)
+
+        var reported: [String] = []
+        controller.recoverRetainedMeetingRecordings(reportSeparateRecording: { reported.append($0) })
+        controller.recoverRetainedMeetingRecordings(reportSeparateRecording: { reported.append($0) })
+
+        let recovered = try #require(try store.meeting(id: id)?.savedRecordingPath)
+        #expect(URL(fileURLWithPath: recovered).resolvingSymlinksInPath() == prior.resolvingSymlinksInPath())
+        #expect(!FileManager.default.fileExists(atPath: combined.path))
+        let continuationReference = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self,
+            from: Data(contentsOf: MeetingRecordingRecoveryReference.url(for: continuation)))
+        #expect(continuationReference.pendingRetentionDecision == false)
+        #expect(continuationReference.isSeparateContinuation == true)
+        #expect(reported.count == 1)
+    }
+
+    @Test("keeping a deferred separate continuation restores the earlier recording")
+    func keepingDeferredSeparateContinuationRestoresEarlierPath() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let continuation = recordings.appendingPathComponent("continuation.wav")
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        try WavWriter.writeWAV(samples: [0.3, 0.4], to: continuation)
+        let id = try insertMeeting(in: store, title: "Separate", savedRecordingPath: prior.path)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        try controller.preserveMeetingRecordingReference(meeting: #require(try store.meeting(id: id)), path: continuation.path,
+            pendingRetentionDecision: true, previousRecordingPath: prior.path, isSeparateContinuation: true)
+        #expect(controller.attachEarlyMeetingRecording(id: id, path: continuation.path))
+
+        try controller.applyMeetingRecordingRetentionDecision(id: id, path: continuation.path, keep: true,
+            previousRecordingPath: prior.path)
+
+        #expect(try store.meeting(id: id)?.savedRecordingPath == prior.path)
+        let reference = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self,
+            from: Data(contentsOf: MeetingRecordingRecoveryReference.url(for: continuation)))
+        #expect(reference.pendingRetentionDecision == false)
+        #expect(reference.isSeparateContinuation == true)
+        #expect(FileManager.default.fileExists(atPath: prior.path))
+        #expect(FileManager.default.fileExists(atPath: continuation.path))
+    }
+
+    @Test("separate continuation stays attached when its earlier clip is unavailable",
+          arguments: [false, true], ["keep", "replay-attached", "replay-before-attachment"])
+    func separateContinuationKeepsPlayableAttachment(corrupt: Bool, operation: String) throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let continuation = recordings.appendingPathComponent("continuation.wav")
+        if corrupt { try Data("not audio".utf8).write(to: prior) }
+        try WavWriter.writeWAV(samples: [0.3, 0.4], to: continuation)
+        let id = try insertMeeting(in: store, title: "Separate",
+            savedRecordingPath: operation == "replay-before-attachment" ? prior.path : continuation.path)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        try controller.preserveMeetingRecordingReference(meeting: #require(try store.meeting(id: id)), path: continuation.path,
+            pendingRetentionDecision: operation == "keep", previousRecordingPath: prior.path, isSeparateContinuation: true)
+
+        if operation == "keep" {
+            try controller.applyMeetingRecordingRetentionDecision(id: id, path: continuation.path, keep: true,
+                previousRecordingPath: prior.path)
+        } else {
+            controller.recoverRetainedMeetingRecordings(reportSeparateRecording: { _ in })
+        }
+
+        let saved = try store.meeting(id: id)?.savedRecordingPath
+        #expect(saved.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() } == continuation.resolvingSymlinksInPath())
+        #expect(FileManager.default.fileExists(atPath: continuation.path))
+    }
+
+    @Test("separate continuation recovery is reported only once across restarts")
+    func separateContinuationRecoveryIsReportedOnce() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let continuation = recordings.appendingPathComponent("continuation.wav")
+        try WavWriter.writeWAV(samples: [0.1, 0.2], to: prior)
+        try WavWriter.writeWAV(samples: [0.3, 0.4], to: continuation)
+        let id = try insertMeeting(in: store, title: "Separate", savedRecordingPath: prior.path)
+        let configStore = makeTestConfigStore(supportDirectory: support)
+        let controller = makeController(dictationStore: store, configStore: configStore)
+        try controller.preserveMeetingRecordingReference(meeting: #require(try store.meeting(id: id)), path: continuation.path,
+            previousRecordingPath: prior.path, isSeparateContinuation: true)
+        // Simulate an interruption after the early save but before combining.
+        #expect(controller.attachEarlyMeetingRecording(id: id, path: continuation.path))
+        var reported: [String] = []
+        controller.recoverRetainedMeetingRecordings(reportSeparateRecording: { reported.append($0) })
+        let reference = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self,
+            from: Data(contentsOf: MeetingRecordingRecoveryReference.url(for: continuation)))
+        #expect(reference.separateContinuationReported == true)
+        let restarted = makeController(dictationStore: store, configStore: configStore)
+        restarted.recoverRetainedMeetingRecordings(reportSeparateRecording: { reported.append($0) })
+
+        #expect(reported.count == 1)
+        #expect(FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: continuation).path))
+        #expect(try store.meeting(id: id)?.savedRecordingPath == prior.path)
+    }
+
+    @Test("meeting deletion removes its separate continuation and recovery reference", arguments: [false, true], [false, true])
+    func deletingMeetingRemovesSeparateContinuation(shared: Bool, pending: Bool) throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let continuation = recordings.appendingPathComponent("continuation.wav")
+        let foreign = recordings.appendingPathComponent("foreign.wav")
+        try Data([1]).write(to: prior)
+        try Data([2]).write(to: continuation)
+        try Data([3]).write(to: foreign)
+        let id = try insertMeeting(in: store, title: "Separate", savedRecordingPath: prior.path)
+        if shared { try insertMeeting(in: store, title: "Shared", savedRecordingPath: continuation.path) }
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let meeting = try #require(try store.meeting(id: id))
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: continuation.path,
+            pendingRetentionDecision: pending, previousRecordingPath: prior.path, isSeparateContinuation: true)
+        if pending { #expect(controller.attachEarlyMeetingRecording(id: id, path: continuation.path)) }
+        try MeetingRecordingRecoveryReference(meetingID: id, startTime: meeting.startTime,
+            databasePath: "/another/database", isSeparateContinuation: true).write(beside: foreign)
+
+        controller.deleteMeeting(id: id)
+
+        #expect(try store.meeting(id: id) == nil)
+        #expect(!FileManager.default.fileExists(atPath: prior.path))
+        #expect(FileManager.default.fileExists(atPath: continuation.path) == shared)
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: continuation).path))
+        #expect(FileManager.default.fileExists(atPath: foreign.path))
+        #expect(FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: foreign).path))
+    }
+
+    @Test("deferred replacements protect an earlier clip still referenced by another recovery", arguments: [false, true])
+    func deferredReplacementsProtectSharedEarlierAudio(keepSecond: Bool) throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let first = recordings.appendingPathComponent("first.wav")
+        let second = recordings.appendingPathComponent("second.wav")
+        for audio in [prior, first, second] { try WavWriter.writeWAV(samples: [0.1, 0.2], to: audio) }
+        let firstID = try insertMeeting(in: store, title: "First", savedRecordingPath: prior.path)
+        let secondID = try insertMeeting(in: store, title: "Second", savedRecordingPath: prior.path)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        for (id, audio) in [(firstID, first), (secondID, second)] {
+            try controller.preserveMeetingRecordingReference(meeting: #require(try store.meeting(id: id)), path: audio.path,
+                pendingRetentionDecision: true, previousRecordingPath: prior.path)
+            #expect(controller.attachEarlyMeetingRecording(id: id, path: audio.path))
+        }
+
+        try controller.applyMeetingRecordingRetentionDecision(id: firstID, path: first.path, keep: true,
+            previousRecordingPath: prior.path)
+        #expect(FileManager.default.fileExists(atPath: prior.path))
+        try controller.applyMeetingRecordingRetentionDecision(id: secondID, path: second.path, keep: keepSecond,
+            previousRecordingPath: prior.path)
+        #expect(FileManager.default.fileExists(atPath: prior.path) == !keepSecond)
+        #expect(try store.meeting(id: secondID)?.savedRecordingPath == (keepSecond ? second.path : prior.path))
+    }
+
+    @Test("foreign database recovery references protect shared audio and remain untouched",
+          arguments: ["recording", "previous", "superseded"], [false, true])
+    func foreignRecoveryReferenceProtectsEarlierAudio(field: String, deleting: Bool) throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let foreign = recordings.appendingPathComponent("foreign.wav")
+        let combined = recordings.appendingPathComponent("combined.wav")
+        for audio in [prior, foreign, combined] { try WavWriter.writeWAV(samples: [0.1, 0.2], to: audio) }
+        let id = try insertMeeting(in: store, title: "Shared across databases", savedRecordingPath: prior.path)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let meeting = try #require(try store.meeting(id: id))
+        let foreignAudio = field == "recording" ? prior : foreign
+        try MeetingRecordingRecoveryReference(meetingID: id, startTime: meeting.startTime,
+            databasePath: support.appendingPathComponent("another.db").path,
+            previousRecordingPath: field == "previous" ? prior.path : nil,
+            supersededRecordingPath: field == "superseded" ? prior.path : nil).write(beside: foreignAudio)
+        let foreignReferenceURL = MeetingRecordingRecoveryReference.url(for: foreignAudio)
+        let foreignReferenceData = try Data(contentsOf: foreignReferenceURL)
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: combined.path,
+            previousRecordingPath: prior.path)
+
+        if deleting {
+            controller.deleteMeeting(id: id)
+            #expect(try store.meeting(id: id) == nil)
+        } else {
+            #expect(controller.attachEarlyMeetingRecording(id: id, path: combined.path))
+            controller.recoverRetainedMeetingRecordings()
+        }
+
+        #expect(FileManager.default.fileExists(atPath: prior.path))
+        #expect(FileManager.default.fileExists(atPath: foreign.path))
+        #expect(try Data(contentsOf: foreignReferenceURL) == foreignReferenceData)
+        #expect(!FileManager.default.fileExists(atPath: MeetingRecordingRecoveryReference.url(for: combined).path))
+    }
+
+    @Test("deferred decisions cannot retire another database's adjacent recovery reference", arguments: [false, true])
+    func deferredDecisionPreservesForeignReference(keep: Bool) throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let continuation = recordings.appendingPathComponent("continuation.wav")
+        for audio in [prior, continuation] { try Data([1]).write(to: audio) }
+        let id = try insertMeeting(in: store, title: "Foreign reference", savedRecordingPath: continuation.path)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let meeting = try #require(try store.meeting(id: id))
+        try MeetingRecordingRecoveryReference(meetingID: id, startTime: meeting.startTime,
+            databasePath: support.appendingPathComponent("another.db").path,
+            pendingRetentionDecision: true).write(beside: continuation)
+        let referenceURL = MeetingRecordingRecoveryReference.url(for: continuation)
+        let referenceData = try Data(contentsOf: referenceURL)
+
+        try controller.applyMeetingRecordingRetentionDecision(id: id, path: continuation.path, keep: keep,
+            previousRecordingPath: prior.path)
+
+        #expect(try store.meeting(id: id)?.savedRecordingPath == (keep ? continuation.path : prior.path))
+        #expect(FileManager.default.fileExists(atPath: continuation.path))
+        #expect(try Data(contentsOf: referenceURL) == referenceData)
+    }
+
+    @Test("another separate continuation for the same meeting protects its earlier clip")
+    func sameMeetingSeparateReferenceProtectsEarlierAudio() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let prior = recordings.appendingPathComponent("prior.wav")
+        let separate = recordings.appendingPathComponent("separate.wav")
+        let combined = recordings.appendingPathComponent("combined.wav")
+        for audio in [prior, separate, combined] { try WavWriter.writeWAV(samples: [0.1, 0.2], to: audio) }
+        let id = try insertMeeting(in: store, title: "Same meeting", savedRecordingPath: prior.path)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+        let meeting = try #require(try store.meeting(id: id))
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: separate.path,
+            previousRecordingPath: prior.path, isSeparateContinuation: true)
+        try controller.preserveMeetingRecordingReference(meeting: meeting, path: combined.path,
+            previousRecordingPath: prior.path)
+
+        #expect(controller.attachEarlyMeetingRecording(id: id, path: combined.path))
+        #expect(FileManager.default.fileExists(atPath: prior.path))
+    }
+
+    @Test("an unrelated unreadable recovery sidecar does not prevent deleting a meeting")
+    func unrelatedUnreadableReferenceDoesNotBlockMeetingDeletion() throws {
+        let store = try makeStore()
+        let support = makeSupportDirectory()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let recordings = support.appendingPathComponent("meeting-recordings")
+        try FileManager.default.createDirectory(at: recordings, withIntermediateDirectories: true)
+        let unreadable = MeetingRecordingRecoveryReference.url(for: recordings.appendingPathComponent("unrelated.wav"))
+        try Data("not JSON".utf8).write(to: unreadable)
+        let id = try insertMeeting(in: store, title: "No audio", savedRecordingPath: nil)
+        let controller = makeController(dictationStore: store, configStore: makeTestConfigStore(supportDirectory: support))
+
+        controller.deleteMeeting(id: id)
+
+        #expect(try store.meeting(id: id) == nil)
+        #expect(FileManager.default.fileExists(atPath: unreadable.path))
+    }
+
+    @Test("deferred resumed retention recovery carries the earlier recording path")
+    func resumedRecordingReferencePreservesEarlierPath() throws {
+        let reference = MeetingRecordingRecoveryReference(
+            meetingID: 1, startTime: "date", databasePath: "/local", pendingRetentionDecision: true,
+            previousRecordingPath: "/saved/prior.wav", supersededRecordingPath: "/saved/continuation.wav"
+        )
+        let decoded = try JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: JSONEncoder().encode(reference))
+        #expect(decoded.previousRecordingPath == "/saved/prior.wav")
+        #expect(decoded.supersededRecordingPath == "/saved/continuation.wav")
+        let legacy = Data(#"{"meetingID":1,"startTime":"date","databasePath":"/local"}"#.utf8)
+        #expect(try JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: legacy).previousRecordingPath == nil)
+        #expect(try JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: legacy).supersededRecordingPath == nil)
+        #expect(try JSONDecoder().decode(MeetingRecordingRecoveryReference.self, from: legacy).separateContinuationReported == nil)
     }
 
     @Test("retranscribe status is unchanged before processing starts")
