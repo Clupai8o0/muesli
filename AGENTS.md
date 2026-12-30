@@ -1,5 +1,8 @@
 # AGENTS.md
 
+Sam's fork: start with [docs/fork/README.md](docs/fork/README.md) for the local
+setup, Wispr Flow replacement roadmap, and upstream-sync workflow.
+
 ## Cloud Agents (Linux)
 
 Muesli is a native macOS app. Cloud Agents run on Linux and cannot build the Swift app, run `swift test`, or exercise `muesli-cli` without a macOS host.
